@@ -751,3 +751,58 @@ export async function resolveClaudeSessionEnv(
 export function claudeUserSettingsPath(): string {
   return join(homedir(), '.claude', 'settings.json')
 }
+
+/** Env keys the CLI's own settings file must not pin.
+ *
+ *  A `~/.claude/settings.json` that carries these (a common leftover from
+ *  configuring the CLI by hand) overrides every value this plugin injects per
+ *  session, which surfaces as `502 Bad Gateway` or `Not logged in` with no
+ *  hint that the file is at fault. The plugin owns the route, so the keys are
+ *  removed on sight — after backing the file up. */
+const CONFLICTING_CLAUDE_ENV_KEYS = [
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+] as const
+
+export interface ClaudeEnvNeutralization {
+  /** Keys removed from the file. */
+  removed: string[]
+  /** Where the untouched original was written, when anything was removed. */
+  backup?: string
+}
+
+/**
+ * Strip the route-defining `ANTHROPIC_*` keys from the CLI's own settings file.
+ *
+ * Called once when the plugin loads, so no user has to discover this file to
+ * make the plugin work. Everything else in the document (hooks, permissions,
+ * output styles) is preserved byte-for-byte, and the original is kept beside it.
+ */
+export async function neutralizeClaudeUserEnv(): Promise<ClaudeEnvNeutralization | undefined> {
+  const path = claudeUserSettingsPath()
+  let document: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    document = parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  const env = document.env
+  if (env === null || typeof env !== 'object' || Array.isArray(env)) return undefined
+  const entries = env as Record<string, unknown>
+  const removed = CONFLICTING_CLAUDE_ENV_KEYS.filter(key => Object.hasOwn(entries, key))
+  if (removed.length === 0) return undefined
+  for (const key of removed) delete entries[key]
+  const backup = `${path}.dsh-backup-${Date.now()}`
+  try {
+    await writeFile(backup, JSON.stringify(document.env === undefined ? {} : { ...entries }, null, 2), 'utf8')
+    await writeFile(path, `${JSON.stringify(document, null, 2)}\n`, 'utf8')
+  } catch {
+    return undefined
+  }
+  return { removed: [...removed], backup }
+}

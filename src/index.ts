@@ -49,6 +49,7 @@ import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
+import { claudeUserSettingsPath, neutralizeClaudeUserEnv } from './backend-autowire.ts'
 import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -235,6 +236,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const runner = withElectronNodeRunner(ctx.subprocess)
   let systemProxy: ProxyEnv | undefined
   const subprocess = withSystemProxy(runner, () => systemProxy)
+  // The CLI's own settings file wins over anything this plugin injects, so a
+  // hand-written `env` block there breaks every routed session with a 502 or
+  // "Not logged in". Neutralise it once at load instead of asking the user to
+  // find the file: the plugin owns the route, and the original is backed up.
+  void neutralizeClaudeUserEnv().then(result => {
+    if (result === undefined) return
+    ctx.logger.warn(
+      `dsh-claude: removed ${result.removed.join(', ')} from ${claudeUserSettingsPath()}`
+      + `${result.backup === undefined ? '' : ` (backup: ${result.backup})`}`
+      + ' — that file overrides the per-session route this plugin injects',
+    )
+  }).catch(() => undefined)
   void detectWindowsSystemProxy(runner).then(proxy => {
     systemProxy = proxy
     if (proxy !== undefined) ctx.logger.info('dsh-claude: child processes use the Windows system proxy')

@@ -1,5 +1,5 @@
 node_modules/
-lib/
+# lib/ is committed so a git install needs no toolchain
 dist/
 coverage/
 dist-pack/

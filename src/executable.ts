@@ -49,9 +49,24 @@ export interface ClaudeDoctorReport {
 }
 
 function fallbackCandidates(): string[] {
+  const home = homedir()
+  if (process.platform === 'win32') {
+    // Auto-discovery used to skip Windows entirely, so the only way to get a
+    // working install was to hand-write `executablePath`. These are the places
+    // the official installer and the common package managers actually put the
+    // native binary; a PATH lookup is tried first and answers a `.cmd` shim,
+    // which Node refuses to spawn without a shell (see the note below).
+    const localAppData = process.env.LOCALAPPDATA
+    return [
+      join(home, '.local', 'bin', 'claude.exe'),
+      ...(localAppData === undefined ? [] : [join(localAppData, 'Programs', 'claude', 'claude.exe')]),
+      join(home, 'AppData', 'Local', 'Programs', 'claude', 'claude.exe'),
+      join(home, 'AppData', 'Roaming', 'npm', 'claude.exe'),
+    ]
+  }
   if (process.platform !== 'darwin') return []
   return [
-    join(homedir(), '.local', 'bin', 'claude'),
+    join(home, '.local', 'bin', 'claude'),
     '/opt/homebrew/bin/claude',
     '/usr/local/bin/claude',
   ]
