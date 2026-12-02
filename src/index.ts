@@ -53,6 +53,7 @@ import { claudeUserSettingsPath, discoverDshBackends, neutralizeClaudeUserEnv, t
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
 import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
+import { PACKAGE_NAME, defaultPatchPath, migratePatchPackageName } from './patch-migration.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
 import { normalizePlanUsage, probePlanUsage, recordPlanUsage } from './plan-usage.ts'
 import { registerPlanUsageRoute } from './plan-usage-routes.ts'
@@ -252,6 +253,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       + `${result.backup === undefined ? '' : ` (backup: ${result.backup})`}`
       + ' — that file overrides the per-session route this plugin injects',
     )
+  }).catch(() => undefined)
+  // A renamed package silently disables the profile row that configures it: the
+  // Loader skips a row whose `name` no longer matches the installed package, and
+  // every setting on it — modelBackends, executablePath — stops applying. The
+  // session then has no gateway route, so credential resolution fails with
+  // "Not logged in" and the turn returns nothing. Repair our own row's name on
+  // load; the Host re-reads the patch on the next start.
+  void migratePatchPackageName(defaultPatchPath()).then(result => {
+    if (result === undefined) return
+    const rows = result.repaired.map(([id, previous]) => `${id}: ${previous} -> ${PACKAGE_NAME}`).join(', ')
+    ctx.logger.warn(`dsh-claude: repaired the package name in ${result.path} (${rows}); restart DSH to apply it`)
   }).catch(() => undefined)
   void detectWindowsSystemProxy(runner).then(proxy => {
     systemProxy = proxy
