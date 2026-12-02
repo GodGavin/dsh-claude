@@ -18,6 +18,7 @@
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -237,6 +238,35 @@ const ANTHROPIC_APIS = new Set(['anthropic', 'messages'])
 
 function isAnthropicApi(api: string | undefined): boolean {
   return ANTHROPIC_APIS.has(typeof api === 'string' ? api.trim().toLowerCase() : '')
+}
+
+/**
+ * The shell Claude Code uses for its own Bash tool on Windows.
+ *
+ * The CLI searches the standard installer locations for Git Bash. This machine
+ * keeps Git under `%LOCALAPPDATA%\Programs\Git`, which the CLI does not look at,
+ * so its Bash tool cannot start and `git`/`cmd`/`bash` all appear broken inside
+ * a Claude session. Naming the executable explicitly is the supported override.
+ *
+ * @returns environment entries to add, or an empty object off Windows or when no
+ *   Git Bash exists at any well-known location.
+ */
+export function claudeShellEnv(): Record<string, string> {
+  if (process.platform !== 'win32') return {}
+  const localAppData = process.env.LOCALAPPDATA
+  const candidates = [
+    ...(localAppData === undefined ? [] : [join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe')]),
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+  ]
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return { CLAUDE_CODE_GIT_BASH_PATH: candidate }
+    } catch {
+      /* Try the next well-known location. */
+    }
+  }
+  return {}
 }
 
 function claudeEnvFromBackend(baseURL: string, key: string, model: string, smallModel: string): Record<string, string> {

@@ -16,7 +16,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
-import { claudeCliVisibleModel, readRouteMode, resolveClaudeSessionEnv } from './backend-autowire.ts'
+import { claudeCliVisibleModel, claudeShellEnv, readRouteMode, resolveClaudeSessionEnv } from './backend-autowire.ts'
 import { DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
@@ -1307,13 +1307,25 @@ export class ClaudeSupervisor {
     // A gateway route replaces the whole auth/endpoint surface of the CLI, so it
     // is resolved before the options are built: official mode yields nothing and
     // leaves every value exactly as upstream sets it.
-    const backendEnv = await resolveClaudeSessionEnv(
+    const routeEnv = await resolveClaudeSessionEnv(
       (this as unknown as { ctx?: unknown }).ctx,
       this.#config,
       model,
       this.#logger,
       lifetime,
     ).then(resolved => resolved?.env).catch(() => undefined)
+    // Build the CLI environment as the inherited process environment plus the
+    // overrides. Passing only the overrides was a regression: `Options.env`
+    // REPLACES the child environment rather than merging into it, so the CLI
+    // started without PATH (or SystemRoot, or TEMP) and every command inside a
+    // Claude session — git, cmd, bash — failed to resolve. The shell hint is
+    // independent of the route: the CLI needs Git Bash in official mode too.
+    const shellEnv = claudeShellEnv()
+    const inherited = { ...process.env } as Record<string, string>
+    const backendEnv = routeEnv === undefined && Object.keys(shellEnv).length === 0
+      ? undefined
+      : { ...inherited, ...shellEnv, ...routeEnv }
+    const routed = routeEnv !== undefined
     const options: ClaudeOptions = {
       pathToClaudeCodeExecutable: this.#config.executablePath,
       cwd,
@@ -1344,7 +1356,7 @@ export class ClaudeSupervisor {
       // that alias currently stands for. A gateway route hands the CLI a
       // spelling it recognizes instead, because it validates the name against
       // its own lineup before any request leaves the process.
-      model: backendEnv === undefined ? claudeModelValue(model) : claudeCliVisibleModel(),
+      model: routed ? claudeCliVisibleModel() : claudeModelValue(model),
       ...(backendEnv === undefined ? {} : { env: backendEnv }),
       ...(thinkingMode === undefined
         ? {}
@@ -1360,10 +1372,11 @@ export class ClaudeSupervisor {
         ...(thinkingMode === 'ultracode' ? { ultracode: true } : {}),
         // The CLI honours `settings.env` more reliably than the spawned
         // environment: the same variables in ~/.claude/settings.json are what
-        // made it authenticate in the first place.
-        ...(backendEnv === undefined
+        // made it authenticate in the first place. Only the route variables
+        // belong here; the full child environment is passed through `env`.
+        ...(routeEnv === undefined
           ? {}
-          : { env: Object.fromEntries(Object.entries(backendEnv).filter(([name]) => name.startsWith('ANTHROPIC_'))) }),
+          : { env: Object.fromEntries(Object.entries(routeEnv).filter(([name]) => name.startsWith('ANTHROPIC_'))) }),
       } as ClaudeSettings,
     }
     entry.query = this.#queryFactory({ prompt: input, options })
