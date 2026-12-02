@@ -106,6 +106,8 @@ function projectModel(row: ModelInfo, id: string): ClaudeModelRow {
 // per-session state would buy nothing.
 let latest: readonly ClaudeModelRow[] | undefined
 let inflight: Promise<readonly ClaudeModelRow[]> | undefined
+/** Rows this plugin contributes on top of the CLI's own lineup. */
+let catalogExtras: readonly ClaudeModelRow[] = []
 
 /**
  * Learn the lineup from one session's initialize response.
@@ -162,7 +164,23 @@ export function claudeLineupKnown(): boolean {
 }
 
 export function latestClaudeModels(): readonly ClaudeModelRow[] {
-  return latest ?? SEED
+  const base = latest ?? SEED
+  if (catalogExtras.length === 0) return base
+  const listed = new Set(base.map(row => row.id))
+  return [...base, ...catalogExtras.filter(row => !listed.has(row.id))]
+}
+
+/**
+ * Extra rows contributed by this plugin (a hub-only model the CLI never
+ * enumerates).
+ *
+ * They are merged at read time rather than baked into `latest`, so a later CLI
+ * probe cannot drop them: the roster is what makes such a model selectable and
+ * what keeps its canonical id stable across CLI releases. Pass an empty array
+ * to advertise only the CLI's own lineup.
+ */
+export function setClaudeCatalogExtras(rows: readonly ClaudeModelRow[]): void {
+  catalogExtras = rows.filter(row => typeof row.id === 'string' && row.id !== '')
 }
 
 /** A throwaway probe should not outlive a wedged CLI. */
@@ -232,7 +250,9 @@ export async function probeClaudeModels(
  * @returns the rows to advertise, never rejecting.
  */
 export function ensureClaudeModels(probe: () => Promise<readonly ModelInfo[]>): Promise<readonly ClaudeModelRow[]> {
-  if (latest !== undefined) return Promise.resolve(latest)
+  // Both branches return the merged view: returning the raw `latest` here made
+  // the selector show fewer rows than the doctor reported.
+  if (latest !== undefined) return Promise.resolve(latestClaudeModels())
   inflight ??= probe()
     .then(models => { recordClaudeModels(models) })
     .catch(() => undefined)
@@ -287,4 +307,5 @@ export function claudeModelValue(id: string): string {
 export function resetClaudeModels(): void {
   latest = undefined
   inflight = undefined
+  catalogExtras = []
 }

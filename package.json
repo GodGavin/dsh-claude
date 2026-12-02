@@ -77,7 +77,9 @@
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.247",
     "dompurify": "^3.4.14",
-    "marked": "^18.0.11"
+    "marked": "^18.0.11",
+    "unrun": "^0.3.1",
+    "yaml": "^2.9.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

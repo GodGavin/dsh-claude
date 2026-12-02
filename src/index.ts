@@ -48,6 +48,7 @@ import { linkedRepositoryShown, touchedFilePaths, touchedPullRequests, touchedRe
 import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
+import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
 import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -491,6 +492,60 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         stopCreated()
       }
     }, 'dsh-claude: preset model sync')
+    // Bootstrap a Claude session onto a Claude model exactly once, and never
+    // touch the selection again.
+    //
+    // Re-checking on every inbox insertion is what made the composer appear to
+    // change model by itself after each turn: the guard normalised the id, the
+    // request header recorded the normalised value, and the next turn saw a
+    // mismatch again. One write per session is enough — the runtime reads the
+    // session's own selection from then on, and a model the user picks later is
+    // honoured because this listener has already retired for that session.
+    ctx.effect(() => {
+      const bootstrapped = new Set<string>()
+      const userChosen = new Set<string>()
+      const bootstrap = (agent: { id: string; ctx: unknown }): void => {
+        if (bootstrapped.has(agent.id)) return
+        const preset = ctx.agentPresets.composedPreset(agent.ctx as never)
+        if (preset !== CLAUDE_CODE_PRESET_ID) return
+        bootstrapped.add(agent.id)
+        const controller = ctx.get('sessionController') as
+          | { selectModel(request: { sessionId: string; provider: string; model: string }): Promise<unknown> }
+          | undefined
+        if (controller === undefined) return
+        const defaults = ctx.get('agentDefaultModel') as { currentSelection(): ModelSelection } | undefined
+        const current = defaults?.currentSelection()
+        // Already on a Claude route: nothing to do, and nothing to normalise.
+        if (current !== undefined && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(current.provider)) return
+        const model = canonicalClaudeModelId(supervisorConfig.defaultModel)
+        if (model === undefined || model === '') return
+        const provider = (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude'
+        void controller.selectModel({ sessionId: agent.id, provider, model }).catch(() => undefined)
+      }
+      const onInbox = ctx.on as unknown as (
+        event: 'agent/inbox/inserted',
+        handler: (payload: { agent: { id: string; ctx: unknown } }) => void,
+      ) => () => void
+      const stopInbox = onInbox('agent/inbox/inserted', ({ agent }) => {
+        if (userChosen.has(agent.id)) return
+        bootstrap(agent)
+        // A gateway route is worth warming: the CLI's cold start otherwise lands
+        // on the first prompt.
+        void supervisor.warm(agent as never)
+      })
+      const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
+      const stopSelected = onPresetSelected('agent-preset/selected', (sessionId, preset) => {
+        if (preset !== CLAUDE_CODE_PRESET_ID) return
+        userChosen.delete(sessionId)
+        bootstrapped.delete(sessionId)
+      })
+      return () => {
+        stopInbox()
+        stopSelected()
+        bootstrapped.clear()
+        userChosen.clear()
+      }
+    }, 'dsh-claude: model bootstrap')
   } catch (error) {
     bootFailure = { step: executableResolved ? 'initialization' : 'executable', error }
   }
@@ -563,6 +618,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.inject(['webServer'], webCtx => {
     registerClaudeClientDiagnosticsRoute(webCtx)
     registerClaudeDoctorRoutes(webCtx, subprocess, supervisor, supervisorConfig, bootFailure)
+    registerClaudeRuntimeRoutes(webCtx, {
+      config: supervisorConfig,
+      snapshots: () => supervisor.snapshots(),
+    })
     const desktopActions = webCtx.get('desktopActions') as { requestRestart?: () => void } | undefined
     registerClaudeUpdateRoutes(webCtx, subprocess, {
       ...(typeof desktopActions?.requestRestart === 'function'

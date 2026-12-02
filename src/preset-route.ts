@@ -3,10 +3,8 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-jobs'
-import { CLAUDE_CODE_PROVIDER } from './constants.ts'
 import { CLAUDE_COMMANDS_SERVICE } from './command-bridge.ts'
 import { claudePresenterDefinitions } from './presenters.ts'
-import { canonicalClaudeModelId } from './model-catalog.ts'
 
 export const name = 'claude-code-preset-route'
 export const inject = ['tools', 'commands']
@@ -16,17 +14,21 @@ export interface Config {
 }
 
 export function apply(ctx: Context, config: Config = {}): void {
-  ctx.on('agent/request', async (_payload, next) => {
-    const upstream = await next()
-    // The returned model is what the Host writes into this request's header,
-    // and that header is the session's persisted selection from then on: write
-    // the selector's own id for it, never a spelling no catalog row carries.
-    return {
-      ...upstream,
-      provider: CLAUDE_CODE_PROVIDER,
-      model: canonicalClaudeModelId(config.model ?? upstream.model ?? 'default'),
-    }
-  })
+  // No request rewriting here.
+  //
+  // This listener used to force every request onto `claude/<model>`. The agent
+  // loop freezes `model.current()` in preStep and asserts that the
+  // `agent/request` proposal equals that frozen selection, so the rewrite threw
+  // "proposed claude/… after step preparation fixed nuctechai/…" on every turn
+  // whose session legitimately held another provider — and it silently replaced
+  // a model the user had chosen.
+  //
+  // The route is decided where the selection lives: a Claude session is
+  // bootstrapped onto a Claude model once, the picker is honoured afterwards,
+  // and the Claude adapter serves exactly the `claude` provider it owns. A
+  // gateway route is applied to the spawned CLI's environment instead
+  // (see backend-autowire.ts), which never contradicts the frozen selection.
+  void config
   // Expose the effective Host command names for collision-safe projection.
   // Claude Skills are not registered as Host commands: the Client slash source
   // submits them as ordinary messages, so no command lifecycle row is created.

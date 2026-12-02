@@ -1,0 +1,757 @@
+/**
+ * Route a Claude Code session to a third-party OpenAI-compatible gateway.
+ *
+ * Claude Code speaks Anthropic's Messages protocol; most in-house hubs speak
+ * OpenAI's chat-completions protocol. This module owns the translation layer
+ * between them: it discovers the providers the DSH profile already configures,
+ * starts a loopback bridge for the chosen one, hands the CLI an
+ * `ANTHROPIC_BASE_URL` pointing at that bridge, and rewrites the upstream model
+ * on the way out.
+ *
+ * Everything here is opt-in through the Settings switch: with the runtime mode
+ * on `official` no override is produced and the CLI behaves exactly as the
+ * signed-in account expects.
+ *
+ * @module @norman-else/dsh-claude/backend-autowire
+ */
+
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { canonicalClaudeModelId, latestClaudeModels } from './model-catalog.ts'
+
+/** One gateway a Claude session may be routed to. */
+export interface ClaudeModelBackend {
+  provider: string
+  baseURL?: string
+  baseURLEnv?: string
+  apiKeyEnv?: string
+  /** `openai-bridge` forces the local translation bridge; `anthropic` speaks the
+   *  Messages protocol directly; anything else is treated as OpenAI-compatible. */
+  api?: string
+  smallModel?: string
+  models?: string[]
+}
+
+/** The configuration slice this module reads. */
+export interface ClaudeBackendConfig {
+  modelBackends?: ClaudeModelBackend[]
+  defaultModel?: string
+  defaultUpstream?: { provider: string; model: string }
+}
+
+/** The runtime mode the Settings switch stores. */
+export type ClaudeRouteMode = 'official' | 'gateway'
+
+/** What the last Claude turn actually used. */
+export interface ClaudeRouteSnapshot {
+  provider: string
+  baseURL: string
+  upstreamModel: string
+  api: string
+  bridge: string
+  sessionModel: string
+}
+
+export interface ClaudeBridgeLogger {
+  info?: (message: string) => void
+  warn?: (message: string) => void
+}
+
+export interface ClaudeBridge {
+  baseUrl: string
+  close: () => void
+}
+
+/** Ring buffer of recent bridge activity, surfaced by the settings page so a
+ *  failing turn can be read without opening the host log. */
+const BRIDGE_LOG_LIMIT = 80
+const bridgeEvents: string[] = []
+let lastRoute: ClaudeRouteSnapshot | undefined
+
+export function recentBridgeEvents(): readonly string[] {
+  return [...bridgeEvents]
+}
+
+export function lastClaudeRoute(): ClaudeRouteSnapshot | undefined {
+  return lastRoute
+}
+
+export function recordBridgeEvent(line: string): void {
+  bridgeEvents.push(`${new Date().toISOString().slice(11, 19)} ${line}`)
+  if (bridgeEvents.length > BRIDGE_LOG_LIMIT) bridgeEvents.splice(0, bridgeEvents.length - BRIDGE_LOG_LIMIT)
+}
+
+function pluginSettingsPath(): string {
+  return dshHomePath('plugins', 'dsh-claude', 'settings.json')
+}
+
+/** Read one JSON document, tolerating every failure mode a user-editable file
+ *  can produce (missing, empty, malformed). */
+async function readJson(path: string): Promise<Record<string, unknown>> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+/** The runtime mode this installation runs Claude sessions with. */
+export async function readRouteMode(): Promise<ClaudeRouteMode> {
+  const document = await readJson(pluginSettingsPath())
+  return document.routeMode === 'official' ? 'official' : 'gateway'
+}
+
+/** Persist the runtime mode, preserving every other settings key. */
+export async function writeRouteMode(mode: ClaudeRouteMode): Promise<void> {
+  const path = pluginSettingsPath()
+  const document = await readJson(path)
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, `${JSON.stringify({ ...document, routeMode: mode }, null, 2)}\n`, 'utf8')
+}
+
+/** The spelling the CLI itself accepts for `--model`.
+ *
+ *  Claude Code validates the model it is handed against the lineup of the
+ *  signed-in account before it sends anything, so a hub name makes it fail with
+ *  "There's an issue with the selected model". The bridge rewrites the upstream
+ *  model anyway, so the CLI only needs a row it recognizes.
+ */
+export function claudeCliVisibleModel(): string {
+  const row = latestClaudeModels().find(candidate => candidate.id !== 'default' && !candidate.id.startsWith('hub:'))
+  return row?.value ?? 'sonnet'
+}
+
+/** The CLI spelling of a selector id, falling back to the backend rosters. */
+export function resolveClaudeModelValue(config: ClaudeBackendConfig, model: string): string {
+  const canonical = canonicalClaudeModelId(model)
+  if (canonical !== model) return canonical
+  for (const backend of config.modelBackends ?? []) {
+    for (const entry of backend.models ?? []) {
+      if (entry === model) return entry
+    }
+  }
+  return model
+}
+
+/** The backend responsible for one model, or `undefined` when the roster does
+ *  not name it. A backend without a `models` list acts as a catch-all. */
+export function findClaudeModelBackend(config: ClaudeBackendConfig, model: string): ClaudeModelBackend | undefined {
+  let catchAll: ClaudeModelBackend | undefined
+  for (const backend of config.modelBackends ?? []) {
+    if (backend.provider === 'claude') continue
+    if (Array.isArray(backend.models) && backend.models.length > 0) {
+      if (backend.models.includes(model)) return backend
+    } else if (catchAll === undefined) {
+      catchAll = backend
+    }
+  }
+  return catchAll
+}
+
+export interface ClaudeDiscovery {
+  backends: ClaudeModelBackend[]
+  defaultSelection?: { provider: string; model: string }
+}
+
+/**
+ * Read the providers the profile already configures.
+ *
+ * The LLM service exposes provider ids but never their endpoints, so the
+ * composed profile YAML is the honest source: it is exactly what the user
+ * edited in DSH. Explicit `modelBackends` on this plugin still wins by name.
+ */
+export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined> {
+  let parse: ((text: string) => unknown) | undefined
+  try {
+    const yaml = await import('yaml') as { parse: (text: string) => unknown }
+    parse = yaml.parse
+  } catch {
+    return undefined
+  }
+  let profiles: string[]
+  try {
+    profiles = await readdir(dshHomePath('profiles'))
+  } catch {
+    return undefined
+  }
+  const backends: ClaudeModelBackend[] = []
+  const seen = new Set<string>()
+  let defaultSelection: ClaudeDiscovery['defaultSelection']
+  for (const profile of profiles) {
+    for (const file of ['cordis.patch.yml', 'cordis.yml']) {
+      let rows: unknown
+      try {
+        rows = parse(await readFile(join(dshHomePath('profiles'), profile, file), 'utf8'))
+      } catch {
+        continue
+      }
+      if (!Array.isArray(rows)) continue
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object') continue
+        const record = row as { id?: unknown; config?: unknown }
+        const config = (record.config ?? {}) as Record<string, unknown>
+        for (const backend of Array.isArray(config.modelBackends) ? config.modelBackends : []) {
+          const candidate = backend as ClaudeModelBackend
+          if (typeof candidate?.provider !== 'string' || candidate.provider === '' || seen.has(candidate.provider)) continue
+          seen.add(candidate.provider)
+          backends.push(candidate)
+        }
+        const providers = config.providers
+        if (providers !== null && typeof providers === 'object') {
+          for (const [id, value] of Object.entries(providers as Record<string, unknown>)) {
+            if (seen.has(id) || value === null || typeof value !== 'object') continue
+            const provider = value as { baseURL?: unknown; apiKeyEnv?: unknown; models?: unknown }
+            if (typeof provider.baseURL !== 'string' || provider.baseURL === '') continue
+            const models = (Array.isArray(provider.models) ? provider.models : [])
+              .map(entry => (typeof entry === 'string' ? entry : (entry as { id?: unknown } | null)?.id))
+              .filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+            seen.add(id)
+            backends.push({
+              provider: id,
+              baseURL: provider.baseURL,
+              apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
+              api: 'openai-bridge',
+              models,
+            })
+          }
+        }
+        if (record.id === 'agent-default-model' && typeof config.provider === 'string' && typeof config.model === 'string') {
+          defaultSelection = { provider: config.provider, model: config.model }
+        }
+      }
+    }
+  }
+  return { backends, ...(defaultSelection === undefined ? {} : { defaultSelection }) }
+}
+
+const ANTHROPIC_APIS = new Set(['anthropic', 'messages'])
+
+function isAnthropicApi(api: string | undefined): boolean {
+  return ANTHROPIC_APIS.has(typeof api === 'string' ? api.trim().toLowerCase() : '')
+}
+
+function claudeEnvFromBackend(baseURL: string, key: string, model: string, smallModel: string): Record<string, string> {
+  return {
+    ANTHROPIC_BASE_URL: baseURL,
+    // A custom base URL is only treated as authenticated when an API key is
+    // present; an AUTH_TOKEN alone leaves the CLI in oauth mode and it refuses
+    // the foreign host with "Not logged in · Please run /login".
+    ANTHROPIC_API_KEY: key,
+    ANTHROPIC_AUTH_TOKEN: key,
+    ANTHROPIC_MODEL: model,
+    ANTHROPIC_SMALL_FAST_MODEL: smallModel === '' ? model : smallModel,
+  }
+}
+
+/** Resolve one credential reference through the Host first, then the ambient
+ *  environment. A credential store that never answers must not wedge a turn. */
+async function resolveBackendKey(ctx: unknown, apiKeyEnv: string | undefined): Promise<string | undefined> {
+  if (typeof apiKeyEnv !== 'string' || apiKeyEnv === '') return undefined
+  try {
+    const credentials = (ctx as { get?: (name: string) => unknown } | undefined)?.get?.('credentials') as
+      | { resolve?: (name: string) => Promise<{ value?: unknown } | undefined> }
+      | undefined
+    if (credentials !== undefined && typeof credentials.resolve === 'function') {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => { resolve(undefined) }, 4000)
+        timer.unref?.()
+      })
+      const hit = await Promise.race([credentials.resolve(apiKeyEnv), timeout])
+      if (timer !== undefined) clearTimeout(timer)
+      const value = hit?.value
+      if (typeof value === 'string' && value !== '') return value
+    }
+  } catch {
+    /* Optional seam; fall through to the process environment. */
+  }
+  const value = process.env[apiKeyEnv]
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/* ------------------------------- translation ------------------------------ */
+
+interface OpenAiToolCall {
+  id: string
+  type: 'function'
+  function: { name: string; arguments: string }
+}
+
+interface OpenAiMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string
+  tool_call_id?: string
+  tool_calls?: OpenAiToolCall[]
+}
+
+interface OpenAiBody {
+  model: string
+  messages: OpenAiMessage[]
+  stream?: boolean
+  max_tokens?: number
+  temperature?: number
+  tools?: unknown[]
+}
+
+interface AnthropicBlock {
+  type: string
+  text?: string
+  id?: string
+  name?: string
+  input?: unknown
+  tool_use_id?: string
+  content?: unknown
+}
+
+interface AnthropicPayload {
+  model?: string
+  system?: unknown
+  messages?: Array<{ role: string; content: unknown }>
+  tools?: Array<{ name?: string; description?: string; input_schema?: unknown }>
+  max_tokens?: number
+  temperature?: number
+  stream?: boolean
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(block => (block !== null && typeof block === 'object' && (block as AnthropicBlock).type === 'text'
+      ? ((block as AnthropicBlock).text ?? '')
+      : ''))
+    .join('')
+}
+
+function translateToOpenAi(payload: AnthropicPayload): OpenAiBody {
+  const messages: OpenAiMessage[] = []
+  const system = textOf(payload.system)
+  if (system !== '') messages.push({ role: 'system', content: system })
+  for (const message of payload.messages ?? []) {
+    const blocks = Array.isArray(message.content) ? message.content as AnthropicBlock[] : undefined
+    if (message.role === 'assistant') {
+      const calls = (blocks ?? [])
+        .filter(block => block.type === 'tool_use')
+        .map(block => ({
+          id: block.id ?? randomUUID(),
+          type: 'function' as const,
+          function: { name: block.name ?? '', arguments: JSON.stringify(block.input ?? {}) },
+        }))
+      messages.push({
+        role: 'assistant',
+        content: textOf(message.content),
+        ...(calls.length === 0 ? {} : { tool_calls: calls }),
+      })
+      continue
+    }
+    if (blocks !== undefined && blocks.some(block => block.type === 'tool_result')) {
+      for (const block of blocks.filter(candidate => candidate.type === 'tool_result')) {
+        messages.push({ role: 'tool', tool_call_id: block.tool_use_id ?? '', content: textOf(block.content) })
+      }
+      const remaining = textOf(message.content)
+      if (remaining !== '') messages.push({ role: 'user', content: remaining })
+      continue
+    }
+    messages.push({ role: 'user', content: textOf(message.content) })
+  }
+  const tools = payload.tools
+  return {
+    model: payload.model ?? '',
+    messages,
+    ...(payload.stream === true ? { stream: true } : {}),
+    ...(typeof payload.max_tokens === 'number' ? { max_tokens: payload.max_tokens } : {}),
+    ...(typeof payload.temperature === 'number' ? { temperature: payload.temperature } : {}),
+    ...(Array.isArray(tools) && tools.length > 0
+      ? {
+          tools: tools.map(tool => ({
+            type: 'function',
+            function: {
+              name: tool.name ?? '',
+              description: tool.description ?? '',
+              parameters: tool.input_schema ?? { type: 'object', properties: {} },
+            },
+          })),
+        }
+      : {}),
+  }
+}
+
+function responseFromOpenAi(body: Record<string, unknown>, model: string): Record<string, unknown> {
+  const choice = (Array.isArray(body.choices) ? body.choices[0] : undefined) as
+    | { message?: { content?: unknown; tool_calls?: OpenAiToolCall[] }; finish_reason?: string }
+    | undefined
+  const content: AnthropicBlock[] = []
+  const text = typeof choice?.message?.content === 'string' ? choice.message.content : ''
+  if (text !== '') content.push({ type: 'text', text })
+  for (const call of choice?.message?.tool_calls ?? []) {
+    let input: unknown = {}
+    try {
+      input = JSON.parse(call.function.arguments) as unknown
+    } catch {
+      input = {}
+    }
+    content.push({ type: 'tool_use', id: call.id, name: call.function.name, input })
+  }
+  const finish = choice?.finish_reason
+  const usage = body.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  return {
+    id: typeof body.id === 'string' ? body.id : `msg_${randomUUID()}`,
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: finish === 'tool_calls' ? 'tool_use' : finish === 'length' ? 'max_tokens' : 'end_turn',
+    stop_sequence: null,
+    usage: { input_tokens: usage?.prompt_tokens ?? 0, output_tokens: usage?.completion_tokens ?? 0 },
+  }
+}
+
+interface OpenAiStreamEvent {
+  choices?: Array<{
+    delta?: {
+      content?: unknown
+      tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>
+    }
+    finish_reason?: string
+  }>
+  usage?: { completion_tokens?: number }
+}
+
+async function translateStream(stream: AsyncIterable<Uint8Array>, emit: (chunk: string) => void): Promise<void> {
+  const messageId = `msg_${randomUUID()}`
+  let nextBlock = 0
+  let textIndex = -1
+  const toolIndices = new Map<number, number>()
+  let finish: string | undefined
+  let outputTokens = 0
+  emit(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: messageId, type: 'message', role: 'assistant', model: '', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`)
+  let buffer = ''
+  const decoder = new TextDecoder()
+  for await (const chunk of stream) {
+    buffer += decoder.decode(chunk, { stream: true })
+    let at = buffer.indexOf('\n')
+    while (at !== -1) {
+      const line = buffer.slice(0, at)
+      buffer = buffer.slice(at + 1)
+      at = buffer.indexOf('\n')
+      if (!line.startsWith('data:')) continue
+      const data = line.slice(5).trim()
+      if (data === '' || data === '[DONE]') continue
+      let event: OpenAiStreamEvent
+      try {
+        event = JSON.parse(data) as OpenAiStreamEvent
+      } catch {
+        continue
+      }
+      const choice = event.choices?.[0]
+      const completion = event.usage?.completion_tokens
+      if (completion !== undefined) outputTokens = completion
+      if (choice?.finish_reason !== undefined) finish = choice.finish_reason
+      const delta = choice?.delta ?? {}
+      if (typeof delta.content === 'string' && delta.content !== '') {
+        if (textIndex === -1) {
+          textIndex = nextBlock++
+          emit(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: textIndex, content_block: { type: 'text', text: '' } })}\n\n`)
+        }
+        emit(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text: delta.content } })}\n\n`)
+      }
+      for (const toolDelta of delta.tool_calls ?? []) {
+        const toolIndex = toolDelta.index ?? 0
+        let block = toolIndices.get(toolIndex)
+        if (block === undefined) {
+          block = nextBlock++
+          toolIndices.set(toolIndex, block)
+          emit(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: block, content_block: { type: 'tool_use', id: toolDelta.id ?? `toolu_${toolIndex}`, name: toolDelta.function?.name ?? '', input: {} } })}\n\n`)
+        }
+        const partial = toolDelta.function?.arguments ?? ''
+        if (partial !== '') emit(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: block, delta: { type: 'input_json_delta', partial_json: partial } })}\n\n`)
+      }
+    }
+  }
+  if (textIndex !== -1) emit(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: textIndex })}\n\n`)
+  for (const block of toolIndices.values()) emit(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: block })}\n\n`)
+  emit(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: finish === 'tool_calls' ? 'tool_use' : finish === 'length' ? 'max_tokens' : 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } })}\n\n`)
+  emit(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
+}
+
+/* --------------------------------- bridge --------------------------------- */
+
+/**
+ * Serve the Anthropic Messages surface the CLI expects and forward it to an
+ * OpenAI-compatible hub.
+ *
+ * Two things make the CLI give up silently when they are wrong, so both are
+ * answered explicitly here: the pre-flight probe (`HEAD /`, `GET /v1/models` —
+ * a 404 reads as "not logged in") and the token-count request it issues before
+ * a turn (a 404 abandons the turn with no output at all).
+ */
+export function startClaudeOpenAiBridge(
+  targetBaseURL: string,
+  key: string,
+  logger: ClaudeBridgeLogger | undefined,
+  forcedModel: string,
+): Promise<ClaudeBridge> {
+  const chatEndpoint = `${targetBaseURL.replace(/\/+$/, '')}/chat/completions`
+  const server: Server = createServer((request, response) => {
+    void (async () => {
+      try {
+        const url = request.url ?? ''
+        recordBridgeEvent(`${request.method ?? '?'} ${url}`)
+        logger?.info?.(`dsh-claude: bridge ${request.method ?? '?'} ${url}`)
+
+        if (request.method === 'POST' && /\/v1\/messages\/count_tokens(?:\?|$)/u.test(url)) {
+          let raw = ''
+          for await (const chunk of request) raw += chunk
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ input_tokens: Math.max(1, Math.ceil(raw.length / 4)) }))
+          return
+        }
+
+        if (request.method !== 'POST') {
+          const headers = {
+            'content-type': 'application/json',
+            'request-id': randomUUID(),
+            'anthropic-organization-id': '00000000-0000-0000-0000-000000000000',
+          }
+          if (/\/v1\/models(?:\?|$)/u.test(url)) {
+            const ids = latestClaudeModels()
+              .map(row => row.value ?? row.id)
+              .filter((id): id is string => typeof id === 'string' && id !== 'default' && !id.startsWith('hub:'))
+            const data = (ids.length === 0 ? ['sonnet'] : ids).map(id => ({
+              type: 'model',
+              id,
+              display_name: id,
+              created_at: '2024-01-01T00:00:00Z',
+            }))
+            response.writeHead(200, headers)
+            response.end(JSON.stringify({ data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null }))
+            return
+          }
+          response.writeHead(200, headers)
+          response.end(JSON.stringify({ ok: true, data: [] }))
+          return
+        }
+
+        if (!/\/v1\/messages(?:\?|$)/u.test(url)) {
+          response.writeHead(404, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'dsh-claude bridge serves only POST /v1/messages' } }))
+          return
+        }
+
+        let raw = ''
+        for await (const chunk of request) raw += chunk
+        let payload: AnthropicPayload
+        try {
+          payload = JSON.parse(raw) as AnthropicPayload
+        } catch {
+          response.writeHead(400, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'malformed JSON body' } }))
+          return
+        }
+
+        const openAiBody = translateToOpenAi(payload)
+        if (forcedModel !== '') openAiBody.model = forcedModel
+        const tools = openAiBody.tools?.length ?? 0
+        recordBridgeEvent(`request model=${openAiBody.model} stream=${openAiBody.stream === true} messages=${openAiBody.messages.length} tools=${tools}`)
+        logger?.info?.(`dsh-claude: bridge request model=${openAiBody.model} stream=${openAiBody.stream === true} messages=${openAiBody.messages.length} tools=${tools}`)
+
+        const upstream = await fetch(chatEndpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(key === '' ? {} : { authorization: `Bearer ${key}` }) },
+          body: JSON.stringify(openAiBody),
+        })
+
+        if (openAiBody.stream === true) {
+          response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+          if (!upstream.ok || upstream.body === null) {
+            const detail = await upstream.text().catch(() => '')
+            recordBridgeEvent(`upstream ${upstream.status}`)
+            logger?.warn?.(`dsh-claude: bridge upstream ${upstream.status} for ${chatEndpoint}: ${detail.slice(0, 500)}`)
+            response.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: `bridge upstream ${upstream.status}: ${detail.slice(0, 300)}` } })}\n\n`)
+            response.end()
+            return
+          }
+          let events = 0
+          const startedAt = Date.now()
+          await translateStream(upstream.body as unknown as AsyncIterable<Uint8Array>, chunk => {
+            events += 1
+            if (!response.destroyed && !response.writableEnded) response.write(chunk)
+          })
+          const elapsed = Date.now() - startedAt
+          recordBridgeEvent(`stream finished events=${events} in ${elapsed}ms`)
+          logger?.info?.(`dsh-claude: bridge stream finished events=${events} in ${elapsed}ms`)
+          response.end()
+          return
+        }
+
+        const text = await upstream.text()
+        let parsed: Record<string, unknown> | undefined
+        try {
+          parsed = JSON.parse(text) as Record<string, unknown>
+        } catch {
+          parsed = undefined
+        }
+        if (!upstream.ok || parsed === undefined) {
+          recordBridgeEvent(`upstream ${upstream.status}`)
+          logger?.warn?.(`dsh-claude: bridge upstream ${upstream.status} for ${chatEndpoint}: ${text.slice(0, 500)}`)
+          response.writeHead(502, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: `bridge upstream ${upstream.status}: ${text.slice(0, 300)}` } }))
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(responseFromOpenAi(parsed, payload.model ?? forcedModel)))
+      } catch (error) {
+        if (response.destroyed || response.writableEnded) return
+        response.writeHead(500, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: error instanceof Error ? error.message : String(error) } }))
+      }
+    })()
+  })
+
+  return new Promise<ClaudeBridge>((resolve, reject) => {
+    const timer = setTimeout(() => { reject(new Error('dsh-claude: the local openai bridge did not start listening within 5s')) }, 5000)
+    timer.unref?.()
+    server.once('listening', () => {
+      clearTimeout(timer)
+      const address = server.address()
+      const port = typeof address === 'object' && address !== null ? address.port : 0
+      resolve({
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => {
+          try { server.closeAllConnections?.() } catch {}
+          try { server.close() } catch {}
+        },
+      })
+    })
+    server.once('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    // Without this the server is only constructed: 'listening' never fires and
+    // every turn waits forever for a base URL that is never handed to the CLI.
+    server.listen(0, '127.0.0.1')
+  })
+}
+
+/* -------------------------------- routing --------------------------------- */
+
+export interface ClaudeSessionEnvResult {
+  env: Record<string, string>
+  route: ClaudeRouteSnapshot
+}
+
+/**
+ * Resolve the environment one Claude session's CLI must run with.
+ *
+ * `undefined` means "no override": official mode, or nothing configured. The
+ * gateway is re-discovered on every entry creation so a provider added later is
+ * routable without restarting DSH.
+ */
+export async function resolveClaudeSessionEnv(
+  ctx: unknown,
+  config: ClaudeBackendConfig,
+  model: string,
+  logger: ClaudeBridgeLogger | undefined,
+  lifetime: AbortController,
+): Promise<ClaudeSessionEnvResult | undefined> {
+  if (await readRouteMode() !== 'gateway') return undefined
+
+  const discovered = await discoverDshBackends().catch(() => undefined)
+  const explicit = config.modelBackends ?? []
+  const explicitProviders = new Set(explicit.map(backend => backend.provider))
+  const liveBackends = [
+    ...explicit,
+    ...(discovered?.backends ?? []).filter(backend => !explicitProviders.has(backend.provider)),
+  ]
+  const liveConfig: ClaudeBackendConfig = {
+    ...config,
+    modelBackends: liveBackends,
+    ...(discovered?.defaultSelection === undefined ? {} : { defaultUpstream: discovered.defaultSelection }),
+  }
+
+  const cliModel = resolveClaudeModelValue(liveConfig, model)
+  const matched = findClaudeModelBackend(liveConfig, cliModel)
+  const backend = matched ?? liveBackends[0]
+  if (backend === undefined) {
+    logger?.warn?.(`dsh-claude: no modelBackend configured for claude model "${model}"; running without a backend override`)
+    return undefined
+  }
+
+  const defaultUpstream = liveConfig.defaultUpstream
+  const upstreamModel = matched !== undefined
+    ? cliModel
+    : defaultUpstream !== undefined && defaultUpstream.provider === backend.provider
+      ? defaultUpstream.model
+      : backend.models?.[0] ?? cliModel
+
+  const baseURL = backend.baseURL !== undefined && backend.baseURL !== ''
+    ? backend.baseURL
+    : backend.baseURLEnv !== undefined && backend.baseURLEnv !== ''
+      ? process.env[backend.baseURLEnv]
+      : undefined
+  if (typeof baseURL !== 'string' || baseURL === '') {
+    logger?.warn?.(`dsh-claude: no baseURL for claude model "${cliModel}" (from "${model}")`)
+    return undefined
+  }
+
+  const apiKeyEnv = backend.apiKeyEnv ?? ''
+  const key = await resolveBackendKey(ctx, apiKeyEnv)
+  if (key === undefined) {
+    logger?.warn?.(`dsh-claude: credential for claude model "${cliModel}" (from "${model}") unresolved (apiKeyEnv="${apiKeyEnv}"); running without a backend override`)
+    return undefined
+  }
+
+  if (isAnthropicApi(backend.api)) {
+    logger?.info?.(`dsh-claude: auto-backend ${model} -> direct anthropic @ ${baseURL}`)
+    const route: ClaudeRouteSnapshot = {
+      provider: backend.provider,
+      baseURL,
+      upstreamModel,
+      api: backend.api ?? '',
+      bridge: baseURL,
+      sessionModel: model,
+    }
+    lastRoute = route
+    return {
+      env: claudeEnvFromBackend(baseURL, key, upstreamModel, backend.smallModel ?? ''),
+      route,
+    }
+  }
+
+  const forced = backend.api === 'openai-bridge'
+  const bridge = await startClaudeOpenAiBridge(baseURL, key, logger, upstreamModel)
+  lifetime.signal.addEventListener('abort', bridge.close, { once: true })
+  const route: ClaudeRouteSnapshot = {
+    provider: backend.provider,
+    baseURL,
+    upstreamModel,
+    api: backend.api ?? '',
+    bridge: bridge.baseUrl,
+    sessionModel: model,
+  }
+  lastRoute = route
+  recordBridgeEvent(`route ${backend.provider} @ ${baseURL} -> ${upstreamModel} via ${bridge.baseUrl}`)
+  logger?.info?.(`dsh-claude: auto-backend ${model} -> openai @ ${baseURL} bridged via ${bridge.baseUrl}${forced ? ' (forced)' : ''}`)
+
+  const cliVisible = claudeCliVisibleModel()
+  return { env: claudeEnvFromBackend(bridge.baseUrl, key, cliVisible, cliVisible), route }
+}
+
+/** Where the CLI stores its own settings; a non-empty `env` there silently
+ *  overrides everything this plugin injects. */
+export function claudeUserSettingsPath(): string {
+  return join(homedir(), '.claude', 'settings.json')
+}
+
+/** Host paths this module's settings surfaces live behind. */
+export const CLAUDE_ROUTE_MODE_PATH = '/plugins/dsh-claude/route-mode'
+export const CLAUDE_RUNTIME_STATUS_PATH = '/plugins/dsh-claude/status'

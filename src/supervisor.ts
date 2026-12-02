@@ -16,6 +16,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
+import { claudeCliVisibleModel, readRouteMode, resolveClaudeSessionEnv } from './backend-autowire.ts'
 import { DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
@@ -386,8 +387,8 @@ function chainEntryUuid(message: SDKMessage): string | undefined {
 function steeredText(prompt: SDKUserMessage['message']['content']): string {
   if (typeof prompt === 'string') return prompt
   return prompt
-    .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
-    .map(block => block.text)
+    .filter((block: { type: string }): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block: { text: string }) => block.text)
     .join('\n')
 }
 
@@ -633,6 +634,34 @@ export class ClaudeSupervisor {
     return 'delivered'
   }
 
+  /**
+   * Start a session's CLI before it is needed.
+   *
+   * A Claude turn pays the CLI's cold start before it produces anything, which
+   * dominates latency on short prompts. Warming on session creation moves that
+   * cost off the critical path. Best effort: any failure leaves the normal
+   * on-demand path untouched.
+   */
+  async warm(agent: Agent, model?: string): Promise<void> {
+    if (this.#disposed) return
+    const sessionId = agent.id
+    const existing = this.#entries.get(sessionId)
+    if (existing !== undefined
+      && existing.state !== 'disposed'
+      && existing.state !== 'disconnected'
+      && existing.state !== 'outcome-unknown') return
+    try {
+      await this.#makeRoom()
+      const cancellation = new AbortController()
+      const entry = await this.#createEntry(agent, model ?? this.#config.defaultModel, undefined, undefined, cancellation.signal)
+      this.#entries.set(sessionId, entry)
+      this.#armIdleTimer(entry)
+      this.#logger?.warn(`dsh-claude: pre-warmed the CLI for ${sessionId}`)
+    } catch (error) {
+      this.#logger?.warn(`dsh-claude: could not pre-warm the CLI for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>> {
     const interruption = this.#interruptions.get(request.agent.id as string)
     if (interruption !== undefined) return interruption.then(() => this.runTurn(request))
@@ -654,7 +683,7 @@ export class ClaudeSupervisor {
         const abortListener = () => {
           if (!admission.admitting) {
             this.#finishTurnAdmission(admission, { error: abortFailure() })
-          } else if (admission.waitedForCapacity && !admission.delivered) {
+          } else if (!admission.delivered) {
             admission.delivered = true
             admission.reject(abortFailure())
           }
@@ -826,6 +855,13 @@ export class ClaudeSupervisor {
     const switchedLive = mode !== entry.thinkingMode && mode !== undefined && effort !== undefined && model === entry.model
       ? await this.#switchEffort(entry, mode, effort)
       : false
+    // A gateway route picks the upstream model in the bridge, so a different
+    // Claude label is not a reason to kill a warm CLI — recreating it cost a
+    // cold start on every single turn. Official mode keeps upstream behaviour.
+    if (model !== entry.model && await readRouteMode() === 'gateway') {
+      this.#logger?.warn(`dsh-claude: reusing the warm CLI for ${sessionId} (label ${entry.model} -> ${model})`)
+      entry.model = model
+    }
     if (model !== entry.model || (mode !== entry.thinkingMode && !switchedLive)) {
       this.#entries.delete(sessionId)
       await this.#disposeEntry(entry, 'model or effort switch')
@@ -1268,6 +1304,16 @@ export class ClaudeSupervisor {
     }
     const userQuestion = createUserQuestionBridge(this.#userQuestions, activeInteraction)
     const canUseTool = createPermissionBridge(this.#approval, activeInteraction, userQuestion, this.planFeedback)
+    // A gateway route replaces the whole auth/endpoint surface of the CLI, so it
+    // is resolved before the options are built: official mode yields nothing and
+    // leaves every value exactly as upstream sets it.
+    const backendEnv = await resolveClaudeSessionEnv(
+      (this as unknown as { ctx?: unknown }).ctx,
+      this.#config,
+      model,
+      this.#logger,
+      lifetime,
+    ).then(resolved => resolved?.env).catch(() => undefined)
     const options: ClaudeOptions = {
       pathToClaudeCodeExecutable: this.#config.executablePath,
       cwd,
@@ -1295,8 +1341,11 @@ export class ClaudeSupervisor {
         ...(forkAt === undefined ? {} : { resumeSessionAt: forkAt }),
       }),
       // `model` is the selector alias DSH persists; the CLI is given the id
-      // that alias currently stands for.
-      model: claudeModelValue(model),
+      // that alias currently stands for. A gateway route hands the CLI a
+      // spelling it recognizes instead, because it validates the name against
+      // its own lineup before any request leaves the process.
+      model: backendEnv === undefined ? claudeModelValue(model) : claudeCliVisibleModel(),
+      ...(backendEnv === undefined ? {} : { env: backendEnv }),
       ...(thinkingMode === undefined
         ? {}
         : thinkingMode === 'off'
@@ -1306,7 +1355,16 @@ export class ClaudeSupervisor {
             : { effort: thinkingMode }),
       // Teammates run inside the CLI process: Desktop has no terminal to put
       // them in, and the team UI reads them off the task stream.
-      settings: { teammateMode: 'in-process', ...(thinkingMode === 'ultracode' ? { ultracode: true } : {}) } satisfies ClaudeSettings,
+      settings: {
+        teammateMode: 'in-process',
+        ...(thinkingMode === 'ultracode' ? { ultracode: true } : {}),
+        // The CLI honours `settings.env` more reliably than the spawned
+        // environment: the same variables in ~/.claude/settings.json are what
+        // made it authenticate in the first place.
+        ...(backendEnv === undefined
+          ? {}
+          : { env: Object.fromEntries(Object.entries(backendEnv).filter(([name]) => name.startsWith('ANTHROPIC_'))) }),
+      } as ClaudeSettings,
     }
     entry.query = this.#queryFactory({ prompt: input, options })
     entry.pump = this.#runDetached(() => this.#pump(entry))
