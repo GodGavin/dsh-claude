@@ -751,7 +751,3 @@ export async function resolveClaudeSessionEnv(
 export function claudeUserSettingsPath(): string {
   return join(homedir(), '.claude', 'settings.json')
 }
-
-/** Host paths this module's settings surfaces live behind. */
-export const CLAUDE_ROUTE_MODE_PATH = '/plugins/dsh-claude/route-mode'
-export const CLAUDE_RUNTIME_STATUS_PATH = '/plugins/dsh-claude/status'

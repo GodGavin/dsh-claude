@@ -12,7 +12,7 @@
     "jsx": "react-jsx",
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["react", "react-dom"]
+    "types": ["node", "react", "react-dom"]
   },
   "include": ["src/client/**/*.ts", "src/client/**/*.tsx", "src/events.ts"],
   "exclude": ["test/**", "lib/**"]

@@ -17,9 +17,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { readFile } from 'node:fs/promises'
+import { CLAUDE_ROUTE_MODE_PATH, CLAUDE_RUNTIME_STATUS_PATH } from './constants.ts'
 import {
-  CLAUDE_ROUTE_MODE_PATH,
-  CLAUDE_RUNTIME_STATUS_PATH,
   claudeUserSettingsPath,
   discoverDshBackends,
   lastClaudeRoute,

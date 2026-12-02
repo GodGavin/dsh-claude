@@ -47,6 +47,10 @@ export const CLAUDE_USAGE_PATH = '/plugins/dsh-claude/usage'
 export const CLAUDE_UPDATE_PATH = '/plugins/dsh-claude/update'
 export const CLAUDE_PROJECTION_PATH = '/plugins/dsh-claude/projection'
 export const CLAUDE_GLOBAL_SETTINGS_PATH = '/plugins/dsh-claude/settings/global'
+/** The official/gateway switch the runtime page writes. */
+export const CLAUDE_ROUTE_MODE_PATH = '/plugins/dsh-claude/route-mode'
+/** The cheap, pollable snapshot the runtime page renders. */
+export const CLAUDE_RUNTIME_STATUS_PATH = '/plugins/dsh-claude/status'
 export const CLAUDE_REPOSITORY_SETUP_PATH = '/plugins/dsh-claude/repository/setup'
 export const CLAUDE_REPOSITORY_ACTION_PATH = '/plugins/dsh-claude/repository/action'
 export const CLAUDE_REVIEW_COMMENT_PATH = '/plugins/dsh-claude/review-comments'

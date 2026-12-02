@@ -21,6 +21,7 @@ import { ClaudeActivityNode, type ClaudeActivityNodeInjected } from './ClaudeAct
 import { backgroundToolCall } from './background-task-api.ts'
 import { cachedExists, sessionFileAddress, type FileMentionSource } from './file-mentions.ts'
 import { ClaudeCodeSettings, isGlobalSettingsView, proseModeOf, type ClaudeCodeSettingsInjected } from './ClaudeCodeSettings.tsx'
+import { ClaudeRuntimeStatus } from './ClaudeRuntimeStatus.tsx'
 import { applyClaudeMarkdownTheme } from './markdown-theme.ts'
 import { pluginRead } from './plugin-transport.ts'
 import { CLAUDE_GLOBAL_SETTINGS_PATH } from '../constants.ts'
@@ -690,4 +691,13 @@ ${error.stack ?? ''}`
     label: () => t('nav'),
     inject: (): ClaudeCodeSettingsInjected => ({ t }),
   }, ClaudeCodeSettings))
+  // The gateway page is its own settings section, not a card inside the doctor
+  // one: it polls a cheap snapshot and must stay readable while the doctor's
+  // live CLI probe is slow or failing.
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: 'claude-runtime',
+    order: 17,
+    label: () => 'cc模型接入网关',
+  }, ClaudeRuntimeStatus))
 }
