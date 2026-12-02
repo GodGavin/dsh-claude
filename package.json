@@ -1,7 +1,7 @@
 {
   "name": "@norman-else/dsh-claude",
   "description": "Run the local Claude Code CLI as a first-class main conversation inside DeepSeek Harness",
-  "version": "0.1.67",
+  "version": "0.1.67-hubroute.1",
   "type": "module",
   "main": "lib/index.mjs",
   "types": "lib/index.d.mts",
@@ -14,6 +14,7 @@
     "test": "vitest run",
     "check": "pnpm run typecheck && pnpm run test && pnpm run build",
     "prepack": "pnpm run build",
+    "prepare": "tsdown",
     "release": "node scripts/publish.mjs",
     "release:check": "node scripts/publish.mjs --dry-run"
   },
