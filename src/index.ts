@@ -526,8 +526,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           | { selectModel(request: { sessionId: string; provider: string; model: string }): Promise<unknown> }
           | undefined
         if (controller === undefined) return
-        const defaults = ctx.get('agentDefaultModel') as { currentSelection(): ModelSelection } | undefined
-        const current = defaults?.currentSelection()
+        // Read the SESSION's own selection, never the profile default.
+        //
+        // This used to read `agentDefaultModel.currentSelection()`, which is the
+        // deployment-wide default and therefore unrelated to what this session
+        // carries. Whenever the profile default was not a Claude route the check
+        // passed and `selectModel` overwrote the session on every inbox
+        // insertion — the model snapped back to one fixed value the moment a
+        // message was sent. The session's recorded selection is the only value
+        // that answers "is this session already on a Claude route?".
+        const agentModel = (agent as { model?: { current?: () => ModelSelection | undefined } }).model
+        let current: ModelSelection | undefined
+        try {
+          current = agentModel?.current?.()
+        } catch {
+          current = undefined
+        }
         // Already on a Claude route: nothing to do, and nothing to normalise.
         if (current !== undefined && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(current.provider)) return
         const model = canonicalClaudeModelId(supervisorConfig.defaultModel)
