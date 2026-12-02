@@ -11,7 +11,7 @@
  *   probe, which is why the page can refresh it every few seconds while the
  *   doctor route stays a deliberate, slow action.
  *
- * @module @norman-else/dsh-claude/runtime-routes
+ * @module @godgavin/dsh-claude/runtime-routes
  */
 
 import type { Context } from '@deepseek-ai/cordis'

@@ -1,5 +1,5 @@
 {
-  "name": "@norman-else/dsh-claude",
+  "name": "@godgavin/dsh-claude",
   "description": "Run the local Claude Code CLI as a first-class main conversation inside DeepSeek Harness",
   "version": "0.1.67-hubroute.1",
   "type": "module",

@@ -20,7 +20,7 @@ async function fixture() {
   const sourceDir = join(root, 'source')
   const targetDir = join(root, 'home', '.agent-presets', 'claude')
   await mkdir(sourceDir, { recursive: true })
-  await writeFile(join(sourceDir, 'agent.cordis.yml'), "# managed\n- name: '@norman-else/dsh-claude/preset-route'\n")
+  await writeFile(join(sourceDir, 'agent.cordis.yml'), "# managed\n- name: '@godgavin/dsh-claude/preset-route'\n")
   await writeFile(join(sourceDir, 'preset.yml'), '# managed\nname: Claude Code CLI\n')
   return { sourceDir, targetDir }
 }
@@ -71,19 +71,19 @@ describe('managed Agent Preset installation', () => {
     const paths = await fixture()
     await expect(ensureManagedPreset(paths)).resolves.toBe('installed')
     const installed = await readFile(join(paths.targetDir, 'agent.cordis.yml'), 'utf8')
-    expect(installed).toContain("name: '@norman-else/dsh-claude/preset-route'")
+    expect(installed).toContain("name: '@godgavin/dsh-claude/preset-route'")
     expect(installed).not.toContain('lib/preset-route.mjs')
   })
 
   it('upgrades legacy bare-specifier content left by older installers', async () => {
     const paths = await fixture()
-    const legacy = '# managed\n- id: claude-code-route\n  name: @norman-else/dsh-claude/preset-route\n'
+    const legacy = '# managed\n- id: claude-code-route\n  name: @godgavin/dsh-claude/preset-route\n'
     await mkdir(paths.targetDir, { recursive: true })
     await writeFile(join(paths.targetDir, 'agent.cordis.yml'), legacy)
     await writeFile(join(paths.targetDir, 'preset.yml'), '# managed\nname: Claude Code CLI\n')
     await expect(ensureManagedPreset(paths)).resolves.toBe('installed')
     const upgraded = await readFile(join(paths.targetDir, 'agent.cordis.yml'), 'utf8')
-    expect(upgraded).toContain("name: '@norman-else/dsh-claude/preset-route'")
+    expect(upgraded).toContain("name: '@godgavin/dsh-claude/preset-route'")
     expect(upgraded).not.toContain('lib/preset-route.mjs')
     await expect(ensureManagedPreset(paths)).resolves.toBe('unchanged')
   })
@@ -99,7 +99,7 @@ describe('managed Agent Preset installation', () => {
     await writeFile(join(paths.targetDir, 'preset.yml'), '# managed\nname: Claude Code CLI\n')
     await expect(ensureManagedPreset(paths)).resolves.toBe('installed')
     const upgraded = await readFile(join(paths.targetDir, 'agent.cordis.yml'), 'utf8')
-    expect(upgraded).toContain("name: '@norman-else/dsh-claude/preset-route'")
+    expect(upgraded).toContain("name: '@godgavin/dsh-claude/preset-route'")
     expect(upgraded).not.toContain('preset-route.mjs')
     await expect(ensureManagedPreset(paths)).resolves.toBe('unchanged')
   })
@@ -107,11 +107,11 @@ describe('managed Agent Preset installation', () => {
   it('upgrades legacy content even when template comments drifted', async () => {
     const paths = await fixture()
     await mkdir(paths.targetDir, { recursive: true })
-    await writeFile(join(paths.targetDir, 'agent.cordis.yml'), '# older installer generation\n- id: claude-code-route\n  name: @norman-else/dsh-claude/preset-route\n')
+    await writeFile(join(paths.targetDir, 'agent.cordis.yml'), '# older installer generation\n- id: claude-code-route\n  name: @godgavin/dsh-claude/preset-route\n')
     await writeFile(join(paths.targetDir, 'preset.yml'), '# managed\nname: Claude Code CLI\n')
     await expect(ensureManagedPreset(paths)).resolves.toBe('installed')
     const upgraded = await readFile(join(paths.targetDir, 'agent.cordis.yml'), 'utf8')
-    expect(upgraded).not.toContain('name: @norman-else/dsh-claude/preset-route')
+    expect(upgraded).not.toContain('name: @godgavin/dsh-claude/preset-route')
     await expect(ensureManagedPreset(paths)).resolves.toBe('unchanged')
   })
 

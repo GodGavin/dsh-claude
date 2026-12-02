@@ -12,7 +12,7 @@
  * on `official` no override is produced and the CLI behaves exactly as the
  * signed-in account expects.
  *
- * @module @norman-else/dsh-claude/backend-autowire
+ * @module @godgavin/dsh-claude/backend-autowire
  */
 
 import { createServer } from 'node:http'
