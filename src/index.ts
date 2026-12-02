@@ -455,8 +455,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         currentSelection: sessionId => {
           const agent = agentOf(sessionId)
           const projections = ctx.get('sessionProjections') as { stateOf(session: unknown, name: string): { pending: Selection | null } | undefined } | undefined
-          const pending = agent === undefined ? undefined : projections?.stateOf(agent.session, 'modelSelection')?.pending
-          return pending ?? defaults()?.currentSelection()
+          // Only what this session itself recorded. Falling back to the profile
+          // default made every fresh session look like it already sat on the
+          // deployment default, so a Claude session was read as "on the other
+          // side" and got moved to that model before its first turn.
+          return agent === undefined ? undefined : projections?.stateOf(agent.session, 'modelSelection')?.pending ?? undefined
         },
         isBlank: sessionId => {
           const session = agentOf(sessionId)?.session as { header: { origin?: string; parentSession?: string }; requestHeader?(): unknown } | undefined
@@ -480,17 +483,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         defaultClaudeModel: () => supervisorConfig.defaultModel,
         warn: message => { ctx.logger.warn(message) },
       })
-      sync.remember(defaults()?.currentSelection())
+      // Seed nothing from the profile default: it describes the deployment, not
+      // a session, and seeding it made `lastOther` point at whatever the default
+      // happened to be so every new session inherited it.
       const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
       const stopSelected = onPresetSelected('agent-preset/selected', (sessionId, preset) => {
         void sync.sync(sessionId, preset)
       })
       // A new session records its preset in its header, not as a selection
-      // event, and its composition lands after agent/created: wait for it.
+      // event, and its composition lands after agent/created. The header is the
+      // authoritative value and is present immediately, so it settles which side
+      // the session belongs to without waiting on the composition; the composed
+      // preset is only a fallback for sessions whose header predates the field.
       const stopCreated = ctx.on('agent/created', ({ agent }) => {
+        const readPreset = (): string | undefined => {
+          const header = (agent.session as { header?: { agentPreset?: string } } | undefined)?.header
+          return header?.agentPreset ?? ctx.agentPresets.composedPreset(agent.ctx)
+        }
         let attempts = 0
         const check = (): void => {
-          const preset = ctx.agentPresets.composedPreset(agent.ctx)
+          const preset = readPreset()
           if (preset !== undefined) {
             void sync.sync(agent.id as string, preset)
             return
