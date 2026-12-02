@@ -49,9 +49,9 @@ import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
-import { claudeUserSettingsPath, neutralizeClaudeUserEnv } from './backend-autowire.ts'
+import { claudeUserSettingsPath, discoverDshBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
-import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels } from './model-catalog.ts'
+import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
 import { normalizePlanUsage, probePlanUsage, recordPlanUsage } from './plan-usage.ts'
@@ -73,6 +73,9 @@ export interface Config {
   model?: string
   idleTimeoutMs?: number
   maxProcesses?: number
+  /** Explicit gateway overrides. Named entries win over the backends discovered
+   *  from the profile's own providers. */
+  modelBackends?: ClaudeModelBackend[]
 }
 
 export const Config: z<Config> = z.object({
@@ -80,6 +83,7 @@ export const Config: z<Config> = z.object({
   model: z.string().default('default'),
   idleTimeoutMs: z.number().min(1_000).max(2_147_483_647).default(30 * 60 * 1_000),
   maxProcesses: z.number().step(1).min(1).default(4),
+  modelBackends: z.array(z.any()).default([]),
 })
 
 const CLAUDE_SCOPE_UNAVAILABLE_MESSAGE = 'agent command scope unavailable (preset route not mounted?)'
@@ -257,9 +261,25 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     idleTimeoutMs: config.idleTimeoutMs ?? 30 * 60 * 1_000,
     maxProcesses: config.maxProcesses ?? 4,
   }
+  // The selector stays exactly the CLI's own lineup: a backend model advertised
+  // as a Claude row reads as a second, conflicting entry and made the gateway's
+  // own row resolve to it. Routing stays invisible — the session keeps a Claude
+  // id and the bridge rewrites the upstream model.
+  setClaudeCatalogExtras([])
+  // Every provider the profile configures becomes a bridge backend, so a Claude
+  // session routes to it without the user repeating baseURL/apiKey/models in
+  // this plugin's own config. Explicit `modelBackends` still wins by name.
+  const discovered = await discoverDshBackends().catch(() => undefined)
+  const explicitBackends = config.modelBackends ?? []
+  const discoveredBackends = discovered?.backends ?? []
+  const explicitProviders = new Set(explicitBackends.map(backend => backend.provider))
   const supervisorConfig = {
     executablePath: '',
     defaultModel: config.model ?? 'default',
+    modelBackends: [
+      ...explicitBackends,
+      ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
+    ],
     ...defaultLimits,
   }
   // Settings overrides win over the plugin config; the supervisor reads the
@@ -581,7 +601,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return configured
       }
 
-      const isClaudePresetSession = (agent: { ctx: unknown }): boolean => {
+      const isClaudePresetSession = (agent: { ctx: unknown; session?: unknown }): boolean => {
+        // `composedPreset` reads the live composition, which lags a preset switch
+        // for a session that already exists: the header keeps the preset it was
+        // created with (`standard`), the picker fires `agent-preset/selected`,
+        // and the new composition lands later. Trust the recorded selection
+        // first — a session whose header says claude is a Claude session even
+        // while its composition is still being rebuilt — then the composition.
+        try {
+          const header = (agent.session as { header?: { agentPreset?: string } } | undefined)?.header
+          if (header?.agentPreset === CLAUDE_CODE_PRESET_ID) return true
+        } catch {
+          /* fall through to the composition */
+        }
         try {
           return ctx.agentPresets.composedPreset(agent.ctx as never) === CLAUDE_CODE_PRESET_ID
         } catch {

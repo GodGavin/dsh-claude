@@ -16,7 +16,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
-import { claudeCliVisibleModel, readRouteMode, resolveClaudeSessionEnv } from './backend-autowire.ts'
+import { claudeCliVisibleModel, readRouteMode, resolveClaudeSessionEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
@@ -85,6 +85,10 @@ export interface ClaudeSupervisorConfig {
   idleTimeoutMs: number
   maxProcesses: number
   defaultModel: string
+  /** Gateways a Claude session may be routed to. The composed set of this
+   *  plugin's explicit `modelBackends` and every provider the profile configures,
+   *  so a Claude session reaches DSH's models without repeating endpoints here. */
+  modelBackends?: ClaudeModelBackend[]
   /** Which renderer the visible turn is produced for; read per message so a
    *  Settings change lands on the next turn without a Host restart. */
   renderMode?: ClaudeRenderMode

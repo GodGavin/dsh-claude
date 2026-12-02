@@ -30,6 +30,34 @@ interface ClaudeCommandView {
   hint?: string;
   prefixed: boolean;
 }
+/**
+ * Route a Claude Code session to a third-party OpenAI-compatible gateway.
+ *
+ * Claude Code speaks Anthropic's Messages protocol; most in-house hubs speak
+ * OpenAI's chat-completions protocol. This module owns the translation layer
+ * between them: it discovers the providers the DSH profile already configures,
+ * starts a loopback bridge for the chosen one, hands the CLI an
+ * `ANTHROPIC_BASE_URL` pointing at that bridge, and rewrites the upstream model
+ * on the way out.
+ *
+ * Everything here is opt-in through the Settings switch: with the runtime mode
+ * on `official` no override is produced and the CLI behaves exactly as the
+ * signed-in account expects.
+ *
+ * @module @godgavin/dsh-claude/backend-autowire
+ */
+/** One gateway a Claude session may be routed to. */
+interface ClaudeModelBackend {
+  provider: string;
+  baseURL?: string;
+  baseURLEnv?: string;
+  apiKeyEnv?: string;
+  /** `openai-bridge` forces the local translation bridge; `anthropic` speaks the
+   *  Messages protocol directly; anything else is treated as OpenAI-compatible. */
+  api?: string;
+  smallModel?: string;
+  models?: string[];
+}
 /** Cordis service this package publishes so a steered message can reach the
  *  turn a Claude session is running. That turn owns the only process that can
  *  read it into Claude at the next model step. */
@@ -367,6 +395,10 @@ interface ClaudeSupervisorConfig {
   idleTimeoutMs: number;
   maxProcesses: number;
   defaultModel: string;
+  /** Gateways a Claude session may be routed to. The composed set of this
+   *  plugin's explicit `modelBackends` and every provider the profile configures,
+   *  so a Claude session reaches DSH's models without repeating endpoints here. */
+  modelBackends?: ClaudeModelBackend[];
   /** Which renderer the visible turn is produced for; read per message so a
    *  Settings change lands on the next turn without a Host restart. */
   renderMode?: ClaudeRenderMode;
@@ -502,6 +534,9 @@ interface Config {
   model?: string;
   idleTimeoutMs?: number;
   maxProcesses?: number;
+  /** Explicit gateway overrides. Named entries win over the backends discovered
+   *  from the profile's own providers. */
+  modelBackends?: ClaudeModelBackend[];
 }
 declare const Config: z<Config>;
 declare function mountClaudeMetadata(ctx: Context, supervisor: ClaudeSupervisor, agent: Agent, model: string, publishCommands?: (commands: readonly ClaudeCommandView[]) => void, resolveCommands?: () => ClaudeAgentCommandService | undefined): (() => Promise<void>) | undefined;
