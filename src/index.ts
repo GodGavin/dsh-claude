@@ -50,6 +50,7 @@ import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
 import { claudeUserSettingsPath, neutralizeClaudeUserEnv } from './backend-autowire.ts'
+import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
 import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -443,34 +444,264 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         mounted.clear()
       }
     }, 'dsh-claude: metadata bridges')
-    // A preset carries no model, so a blank session switched to or created
-    // under one preset can still sit on the other side's model. Move it over
-    // through the session controller, the only writer that keeps the Host's
-    // per-session selection cache in step with the logged pick.
+    // Keep a Claude-preset session's frozen model on the route the Claude
+    // adapter actually serves.
+    //
+    // The loop freezes `agent.model.current()` in preStep and the Host asserts
+    // that the `agent/request` proposal equals that frozen selection. A fresh
+    // Claude session starts from AgentOptions (the profile default, e.g.
+    // nuctechai/DeepSeek-V4-Flash) and the desktop picker writes the same value
+    // into the session right after creation, so recording one selection and
+    // hoping it sticks loses the race: the turn then runs on the other provider
+    // and Claude Code never owns it, leaving Bash as a presentation-only mirror
+    // that answers "Claude Code owns execution of Bash".
+    //
+    // Three pieces hold the route:
+    //   - `installClaudeModelGuard` intercepts current()/select() so a pick by
+    //     the user is recorded as such and never rewritten again.
+    //   - `ensureClaude` preselects the Claude route once per session, before
+    //     preStep freezes it, and retries until current() proves the write landed.
+    //   - the `agent/request` listener realigns the proposal to the live
+    //     selection, so proposed-equals-frozen holds by construction whatever
+    //     the guard managed to install.
     ctx.effect(() => {
       type Selection = ModelSelection
-      const agentOf = (sessionId: string) => ctx.agents.get(sessionId as never)
+      const agentOf = (sessionId: string) => ctx.agents.get(sessionId as never) as unknown as
+        | { id: string; ctx: unknown; model?: { current?: () => Selection | undefined; select?: (selection: Selection) => unknown }; session?: unknown }
+        | undefined
       const defaults = () => ctx.get('agentDefaultModel') as { currentSelection(): Selection } | undefined
+
+      /** Whether `target` is already what the Agent reports. */
+      const reached = (agentId: string, target: Selection): boolean => {
+        const current = agentOf(agentId)?.model?.current?.()
+        return current !== undefined && current.provider === target.provider && current.model === target.model
+      }
+
+      const sleepMs = (ms: number) => new Promise<void>(resolve => {
+        setTimeout(resolve, ms).unref?.()
+      })
+      const APPEND_REENTER_RE = /cannot reenter while another append is being published/
+
+      /** Repeat a selection until `verify` (when supplied) accepts it. */
+      const retryClaudeSelect = async (
+        doSelect: () => void | Promise<void>,
+        label: string,
+        verify?: () => boolean,
+      ): Promise<void> => {
+        let attempts = 0
+        for (;;) {
+          try {
+            await doSelect()
+            if (verify !== undefined && !verify()) {
+              // The durable append was accepted, yet the fold current() still
+              // reads the pre-record route. Prove it loudly instead of silently
+              // stepping into the Host's "agent/request proposed X after step
+              // preparation fixed Y" assert.
+              ctx.logger.warn(`dsh-claude: ${label} recorded but current() still diverges (attempt ${attempts}); retrying`)
+              if (++attempts >= 200) {
+                throw new Error(`dsh-claude: ${label} could not verify current() after ${attempts} attempts`)
+              }
+              await sleepMs(50)
+              continue
+            }
+            ctx.logger.warn(`dsh-claude: ${label} landed attempt ${attempts}`)
+            return
+          } catch (error) {
+            if (APPEND_REENTER_RE.test(error instanceof Error ? error.message : String(error))) {
+              if (++attempts >= 200) throw error
+              await sleepMs(50)
+              continue
+            }
+            throw error
+          }
+        }
+      }
+
+      /**
+       * Write one selection and prove it landed.
+       *
+       * `handle.select()` can resolve while current() keeps reading the previous
+       * route — its idempotence guard no-ops, or the fold never sees the event.
+       * When that happens the next attempt appends the event directly instead of
+       * calling select() again.
+       */
+      const recordClaudeSelection = async (agent: { id: string }, target: Selection, label: string): Promise<void> => {
+        let directAppend = false
+        const verify = (): boolean => {
+          let ok = false
+          try {
+            ok = reached(agent.id, target)
+          } catch {
+            ok = false
+          }
+          if (!ok) directAppend = true
+          return ok
+        }
+        await retryClaudeSelect(
+          async () => {
+            const live = agentOf(agent.id) as { model?: { select?: (selection: Selection) => void }; session?: { append?: (type: string, data: unknown) => void } } | undefined
+            const handle = live?.model
+            if (!directAppend && handle !== undefined && typeof handle.select === 'function') {
+              internalSelectionWrite = true
+              try {
+                handle.select(target)
+              } finally {
+                internalSelectionWrite = false
+              }
+              return
+            }
+            directAppend = true
+            const session = live?.session
+            if (session === undefined || typeof session.append !== 'function') {
+              throw new Error(`dsh-claude: cannot record ${label} for ${agent.id}: no live session`)
+            }
+            session.append('model/selection', target)
+          },
+          label,
+          verify,
+        )
+      }
+
+      /** The model id the Session actually persisted, before any normalisation. */
+      const claudeSessionTargets = new Map<string, Selection>()
+      /** Sessions whose model the user picked. Nothing here rewrites them again. */
+      const userChosenSessions = new Set<string>()
+      /** True while this plugin writes a selection, so its own writes do not count as a pick. */
+      let internalSelectionWrite = false
+      /** Sessions already bootstrapped. A second write never happens. */
+      const initializedSessions = new Set<string>()
+
+      /** The Claude model a session starts on when the profile names none. */
+      const claudeDefaultModel = (): string => {
+        const configured = supervisorConfig.defaultModel
+        if (configured !== 'default' && configured !== '') return configured
+        const dsh = defaults()?.currentSelection()
+        if (dsh !== undefined && dsh.provider !== '' && dsh.model !== ''
+          && !(CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(dsh.provider)) return dsh.model
+        return configured
+      }
+
+      const isClaudePresetSession = (agent: { ctx: unknown }): boolean => {
+        try {
+          return ctx.agentPresets.composedPreset(agent.ctx as never) === CLAUDE_CODE_PRESET_ID
+        } catch {
+          return false
+        }
+      }
+
+      /** The selection a Claude-preset step must freeze for `base`. */
+      const claudeGuardTargetFor = (base: Selection | undefined): Selection | undefined => {
+        const raw = base?.model ?? claudeDefaultModel()
+        // An already-Claude selection is returned untouched: rewriting it, even
+        // just to an alias, is what made the model look self-modifying.
+        if (base !== undefined && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(base.provider)
+          && typeof raw === 'string' && raw !== '') {
+          return {
+            provider: (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude',
+            model: raw,
+            ...(base.reasoningEffort === undefined ? {} : { reasoningEffort: base.reasoningEffort }),
+          }
+        }
+        const model = claudeCliVisibleModel()
+        if (typeof model !== 'string' || model === '') return undefined
+        return {
+          provider: (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude',
+          model,
+          ...(base?.reasoningEffort === undefined ? {} : { reasoningEffort: base.reasoningEffort }),
+        }
+      }
+
+      /**
+       * Make a Claude-preset session's AgentModel report the route the session
+       * really holds, and record a user's pick as final.
+       */
+      const guardedHandles = new WeakSet<object>()
+      const installClaudeModelGuard = (agent: { id: string; ctx: unknown; model?: unknown }): void => {
+        const handle = agent.model as
+          | { current?: () => Selection | undefined; select?: (selection: Selection) => unknown }
+          | undefined
+        if (handle === undefined || typeof handle.current !== 'function' || typeof handle.select !== 'function') return
+        if (guardedHandles.has(handle)) return
+        guardedHandles.add(handle)
+        const originalCurrent = handle.current.bind(handle)
+        const originalSelect = handle.select.bind(handle)
+        try {
+          Object.defineProperty(handle, 'current', {
+            configurable: true,
+            writable: true,
+            value: function current(): Selection | undefined {
+              const actual = originalCurrent()
+              if (!isClaudePresetSession(agent) || actual === undefined) return actual
+              // Report exactly what the Session holds; the request proposal is
+              // realigned to it instead of the value being rewritten here.
+              claudeSessionTargets.set(agent.id, {
+                provider: actual.provider,
+                model: actual.model,
+                ...(actual.reasoningEffort === undefined ? {} : { reasoningEffort: actual.reasoningEffort }),
+              })
+              return actual
+            },
+          })
+          Object.defineProperty(handle, 'select', {
+            configurable: true,
+            writable: true,
+            value: function select(selection: Selection): unknown {
+              if (selection === undefined || !isClaudePresetSession(agent)) return originalSelect(selection)
+              // A selection this plugin did not make is the user's: honour it
+              // verbatim and never touch it again, whichever provider it names.
+              if (!internalSelectionWrite) {
+                userChosenSessions.add(agent.id)
+                claudeSessionTargets.set(agent.id, {
+                  provider: selection.provider,
+                  model: selection.model,
+                  ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+                })
+              }
+              return originalSelect(selection)
+            },
+          })
+        } catch (error) {
+          ctx.logger.warn(`dsh-claude: could not guard the model selection of ${agent.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
+      const inflightSelects = new Set<string>()
       const sync = createPresetModelSync({
+        // The live AgentModel is the only per-session truth; the profile default
+        // describes the deployment and must never stand in for it.
         currentSelection: sessionId => {
-          const agent = agentOf(sessionId)
-          const projections = ctx.get('sessionProjections') as { stateOf(session: unknown, name: string): { pending: Selection | null } | undefined } | undefined
-          // Only what this session itself recorded. Falling back to the profile
-          // default made every fresh session look like it already sat on the
-          // deployment default, so a Claude session was read as "on the other
-          // side" and got moved to that model before its first turn.
-          return agent === undefined ? undefined : projections?.stateOf(agent.session, 'modelSelection')?.pending ?? undefined
+          try {
+            return agentOf(sessionId)?.model?.current?.()
+          } catch {
+            return undefined
+          }
         },
         isBlank: sessionId => {
-          const session = agentOf(sessionId)?.session as { header: { origin?: string; parentSession?: string }; requestHeader?(): unknown } | undefined
-          // Subagents follow their parent; the controller refuses to select for them.
+          const session = agentOf(sessionId)?.session as
+            | { header: { origin?: string; parentSession?: string }; requestHeader?(): unknown }
+            | undefined
           if (session === undefined || session.header.origin === 'subagent' || session.header.parentSession !== undefined) return false
           return session.requestHeader?.() === undefined
         },
         selectModel: async request => {
-          const controller = ctx.get('sessionController') as { selectModel(request: { sessionId: string } & Selection): Promise<unknown> } | undefined
+          const agent = agentOf(request.sessionId) as { id: string } | undefined
+          const target: Selection = {
+            provider: request.provider,
+            model: request.model,
+            ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+          }
+          if (agent !== undefined) {
+            await recordClaudeSelection(agent, target, `preset sync ${target.provider}/${target.model} for ${request.sessionId}`)
+            return undefined
+          }
+          const controller = ctx.get('sessionController') as
+            | { selectModel(request: { sessionId: string } & Selection): Promise<unknown> }
+            | undefined
           if (controller === undefined) throw new Error('the Host mounts no session controller')
-          return controller.selectModel(request)
+          return retryClaudeSelect(
+            async () => { await controller.selectModel(request) },
+            `controller ${target.provider}/${target.model} for ${request.sessionId}`,
+          )
         },
         fallbackOtherModel: async () => {
           for (const provider of ctx.llm.listProviders()) {
@@ -480,111 +711,134 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }
           return undefined
         },
-        defaultClaudeModel: () => supervisorConfig.defaultModel,
+        defaultClaudeModel: claudeDefaultModel,
         warn: message => { ctx.logger.warn(message) },
       })
-      // Seed nothing from the profile default: it describes the deployment, not
-      // a session, and seeding it made `lastOther` point at whatever the default
-      // happened to be so every new session inherited it.
+
+      /** Start a Claude session's CLI while the user is still typing. */
+      const prewarmClaude = (agent: { id: string }, model?: string): void => {
+        void readRouteMode().then(mode => {
+          if (mode !== 'gateway') return undefined
+          return supervisor.warm(agent as never, model)
+        }).catch(() => undefined)
+      }
+
+      /** Preselect the Claude route once per session, before preStep freezes it. */
+      const ensureClaude = (agent: { id: string; ctx: unknown; model?: unknown } | undefined): void => {
+        if (agent === undefined) return
+        installClaudeModelGuard(agent)
+        try {
+          if (!isClaudePresetSession(agent)) return
+          // The user's own pick is final, and bootstrap happens at most once per
+          // session: re-checking on every insertion is what snapped the composer
+          // back to a Claude row after each turn.
+          if (userChosenSessions.has(agent.id) || initializedSessions.has(agent.id)) {
+            prewarmClaude(agent)
+            return
+          }
+          const handle = agentOf(agent.id)?.model as
+            | { current?: () => Selection | undefined; select?: (selection: Selection) => unknown }
+            | undefined
+          if (handle === undefined || typeof handle.current !== 'function' || typeof handle.select !== 'function') return
+          let current: Selection | undefined
+          try {
+            current = handle.current()
+          } catch {
+            current = undefined
+          }
+          // Already on a Claude route: nothing to bootstrap.
+          if (current !== undefined
+            && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(current.provider)
+            && typeof current.model === 'string' && current.model !== '') {
+            initializedSessions.add(agent.id)
+            prewarmClaude(agent, current.model)
+            return
+          }
+          const target = claudeGuardTargetFor(current)
+          if (target === undefined) return
+          initializedSessions.add(agent.id)
+          if (inflightSelects.has(agent.id)) return
+          inflightSelects.add(agent.id)
+          void recordClaudeSelection(agent, target, `preselect ${target.provider}/${target.model} for ${agent.id}`)
+            .catch(() => undefined)
+            .finally(() => { inflightSelects.delete(agent.id) })
+        } catch {
+          /* a sync hiccup must never interrupt a run */
+        }
+      }
+
+      // Seed the remembered sides from the current default, as upstream does:
+      // it is the only value available before any session reports one.
+      sync.remember(defaults()?.currentSelection())
+      for (const agent of ctx.agents.list()) {
+        if (agent.ctx === undefined) continue
+        ensureClaude(agent as never)
+      }
+      // Every message enters an inbox by a standard splice, and the fold emits
+      // this event BEFORE delivery wakes the driver, so the loop's preStep runs
+      // strictly after this listener: recording the route here guarantees the
+      // frozen choice is Claude on every turn, fresh or resumed.
+      const stopInbox = ctx.on('agent/inbox/inserted', ({ agent }) => {
+        ensureClaude(agent as never)
+        prewarmClaude(agent as never)
+      })
       const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
       const stopSelected = onPresetSelected('agent-preset/selected', (sessionId, preset) => {
         void sync.sync(sessionId, preset)
+        if (preset !== CLAUDE_CODE_PRESET_ID) return
+        ensureClaude(ctx.agents.get(sessionId as never) as never)
       })
-      // A new session records its preset in its header, not as a selection
-      // event, and its composition lands after agent/created. The header is the
-      // authoritative value and is present immediately, so it settles which side
-      // the session belongs to without waiting on the composition; the composed
-      // preset is only a fallback for sessions whose header predates the field.
       const stopCreated = ctx.on('agent/created', ({ agent }) => {
-        const readPreset = (): string | undefined => {
-          const header = (agent.session as { header?: { agentPreset?: string } } | undefined)?.header
-          return header?.agentPreset ?? ctx.agentPresets.composedPreset(agent.ctx)
-        }
         let attempts = 0
         const check = (): void => {
-          const preset = readPreset()
+          let preset: string | undefined
+          try {
+            preset = ctx.agentPresets.composedPreset(agent.ctx)
+          } catch {
+            preset = undefined
+          }
           if (preset !== undefined) {
-            void sync.sync(agent.id as string, preset)
+            ensureClaude(agent as never)
             return
           }
-          if (++attempts < 25) setTimeout(check, 200).unref?.()
+          if (++attempts < 160) setTimeout(check, 250).unref?.()
         }
         check()
         return undefined
       })
-      return () => {
-        stopSelected()
-        stopCreated()
-      }
-    }, 'dsh-claude: preset model sync')
-    // Bootstrap a Claude session onto a Claude model exactly once, and never
-    // touch the selection again.
-    //
-    // Re-checking on every inbox insertion is what made the composer appear to
-    // change model by itself after each turn: the guard normalised the id, the
-    // request header recorded the normalised value, and the next turn saw a
-    // mismatch again. One write per session is enough — the runtime reads the
-    // session's own selection from then on, and a model the user picks later is
-    // honoured because this listener has already retired for that session.
-    ctx.effect(() => {
-      const bootstrapped = new Set<string>()
-      const userChosen = new Set<string>()
-      const bootstrap = (agent: { id: string; ctx: unknown }): void => {
-        if (bootstrapped.has(agent.id)) return
-        const preset = ctx.agentPresets.composedPreset(agent.ctx as never)
-        if (preset !== CLAUDE_CODE_PRESET_ID) return
-        bootstrapped.add(agent.id)
-        const controller = ctx.get('sessionController') as
-          | { selectModel(request: { sessionId: string; provider: string; model: string }): Promise<unknown> }
-          | undefined
-        if (controller === undefined) return
-        // Read the SESSION's own selection, never the profile default.
-        //
-        // This used to read `agentDefaultModel.currentSelection()`, which is the
-        // deployment-wide default and therefore unrelated to what this session
-        // carries. Whenever the profile default was not a Claude route the check
-        // passed and `selectModel` overwrote the session on every inbox
-        // insertion — the model snapped back to one fixed value the moment a
-        // message was sent. The session's recorded selection is the only value
-        // that answers "is this session already on a Claude route?".
-        const agentModel = (agent as { model?: { current?: () => ModelSelection | undefined } }).model
-        let current: ModelSelection | undefined
+      // Final say on the proposal itself: this root listener runs outside the
+      // preset scope, so aligning the proposal to the selection preStep froze
+      // makes the proposed-equals-frozen assertion hold by construction.
+      const stopRequest = ctx.on('agent/request', async (_payload: unknown, next: () => Promise<{ provider: string; model: string }>) => {
+        const upstream = await next()
         try {
-          current = agentModel?.current?.()
+          const agent = (ctx.agents as unknown as { currentInitiator(): { id: string; ctx: unknown } | undefined }).currentInitiator()
+          if (agent === undefined || agent.id === undefined || !isClaudePresetSession(agent)) return upstream
+          let target = claudeSessionTargets.get(agent.id)
+          try {
+            const live = agentOf(agent.id)?.model?.current?.()
+            if (live !== undefined) target = live
+          } catch {
+            /* keep the recorded target */
+          }
+          if (target === undefined) return upstream
+          if (upstream.provider === target.provider && upstream.model === target.model) return upstream
+          ctx.logger.info?.(`dsh-claude: request realigned ${upstream.provider}/${upstream.model} -> ${target.provider}/${target.model} for ${agent.id}`)
+          return { ...upstream, provider: target.provider, model: target.model }
         } catch {
-          current = undefined
+          return upstream
         }
-        // Already on a Claude route: nothing to do, and nothing to normalise.
-        if (current !== undefined && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(current.provider)) return
-        const model = canonicalClaudeModelId(supervisorConfig.defaultModel)
-        if (model === undefined || model === '') return
-        const provider = (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude'
-        void controller.selectModel({ sessionId: agent.id, provider, model }).catch(() => undefined)
-      }
-      const onInbox = ctx.on as unknown as (
-        event: 'agent/inbox/inserted',
-        handler: (payload: { agent: { id: string; ctx: unknown } }) => void,
-      ) => () => void
-      const stopInbox = onInbox('agent/inbox/inserted', ({ agent }) => {
-        if (userChosen.has(agent.id)) return
-        bootstrap(agent)
-        // A gateway route is worth warming: the CLI's cold start otherwise lands
-        // on the first prompt.
-        void supervisor.warm(agent as never)
-      })
-      const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
-      const stopSelected = onPresetSelected('agent-preset/selected', (sessionId, preset) => {
-        if (preset !== CLAUDE_CODE_PRESET_ID) return
-        userChosen.delete(sessionId)
-        bootstrapped.delete(sessionId)
       })
       return () => {
         stopInbox()
         stopSelected()
-        bootstrapped.clear()
-        userChosen.clear()
+        stopCreated()
+        stopRequest()
+        initializedSessions.clear()
+        userChosenSessions.clear()
+        claudeSessionTargets.clear()
       }
-    }, 'dsh-claude: model bootstrap')
+    }, 'dsh-claude: preset model sync')
   } catch (error) {
     bootFailure = { step: executableResolved ? 'initialization' : 'executable', error }
   }
