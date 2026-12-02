@@ -18,7 +18,6 @@
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -240,33 +239,15 @@ function isAnthropicApi(api: string | undefined): boolean {
   return ANTHROPIC_APIS.has(typeof api === 'string' ? api.trim().toLowerCase() : '')
 }
 
-/**
- * The shell Claude Code uses for its own Bash tool on Windows.
+/** The inherited process environment with undefined entries dropped.
  *
- * The CLI searches the standard installer locations for Git Bash. This machine
- * keeps Git under `%LOCALAPPDATA%\Programs\Git`, which the CLI does not look at,
- * so its Bash tool cannot start and `git`/`cmd`/`bash` all appear broken inside
- * a Claude session. Naming the executable explicitly is the supported override.
- *
- * @returns environment entries to add, or an empty object off Windows or when no
- *   Git Bash exists at any well-known location.
- */
-export function claudeShellEnv(): Record<string, string> {
-  if (process.platform !== 'win32') return {}
-  const localAppData = process.env.LOCALAPPDATA
-  const candidates = [
-    ...(localAppData === undefined ? [] : [join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe')]),
-    'C:\\Program Files\\Git\\bin\\bash.exe',
-    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
-  ]
-  for (const candidate of candidates) {
-    try {
-      if (statSync(candidate).isFile()) return { CLAUDE_CODE_GIT_BASH_PATH: candidate }
-    } catch {
-      /* Try the next well-known location. */
-    }
-  }
-  return {}
+ *  `Options.env` replaces the child environment rather than merging into it, so
+ *  every override set handed to the CLI must carry the process environment or
+ *  the CLI starts without PATH and cannot run its own shell. */
+function inheritedEnv(): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  )
 }
 
 function claudeEnvFromBackend(baseURL: string, key: string, model: string, smallModel: string): Record<string, string> {
@@ -752,7 +733,7 @@ export async function resolveClaudeSessionEnv(
     }
     lastRoute = route
     return {
-      env: claudeEnvFromBackend(baseURL, key, upstreamModel, backend.smallModel ?? ''),
+      env: { ...inheritedEnv(), ...claudeEnvFromBackend(baseURL, key, upstreamModel, backend.smallModel ?? '') },
       route,
     }
   }
@@ -773,7 +754,7 @@ export async function resolveClaudeSessionEnv(
   logger?.info?.(`dsh-claude: auto-backend ${model} -> openai @ ${baseURL} bridged via ${bridge.baseUrl}${forced ? ' (forced)' : ''}`)
 
   const cliVisible = claudeCliVisibleModel()
-  return { env: claudeEnvFromBackend(bridge.baseUrl, key, cliVisible, cliVisible), route }
+  return { env: { ...inheritedEnv(), ...claudeEnvFromBackend(bridge.baseUrl, key, cliVisible, cliVisible) }, route }
 }
 
 /** Where the CLI stores its own settings; a non-empty `env` there silently
