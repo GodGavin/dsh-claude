@@ -683,11 +683,33 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               // verbatim and never touch it again, whichever provider it names.
               if (!internalSelectionWrite) {
                 userChosenSessions.add(agent.id)
+                // The picker offers DSH's own providers next to the Claude
+                // lineup. Picking one is legitimate — it names the model the
+                // gateway should serve — but the SESSION must still run on the
+                // `claude` provider, because that is the only provider the
+                // Claude adapter is registered for. Keeping the foreign provider
+                // here sent the turn to DSH's own model client, where Claude Code
+                // owns no tools and Bash answers "Claude Code owns execution of
+                // Bash". The model name is preserved, so `resolveClaudeModelValue`
+                // still matches the backend and the bridge rewrites upstream.
+                const provider = (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(selection.provider)
+                  ? selection.provider
+                  : (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude'
                 claudeSessionTargets.set(agent.id, {
-                  provider: selection.provider,
+                  provider,
                   model: selection.model,
                   ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
                 })
+                if (provider !== selection.provider) {
+                  // Record the Claude route for this session, then stop: the
+                  // user's model choice stands, only its provider is retargeted.
+                  void recordClaudeSelection(
+                    agent,
+                    { provider, model: selection.model, ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }) },
+                    `retarget ${selection.provider}/${selection.model} -> ${provider} for ${agent.id}`,
+                  ).catch(() => undefined)
+                  return undefined
+                }
               }
               return originalSelect(selection)
             },
