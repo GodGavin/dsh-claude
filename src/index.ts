@@ -677,14 +677,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             value: function current(): Selection | undefined {
               const actual = originalCurrent()
               if (!isClaudePresetSession(agent) || actual === undefined) return actual
-              // Report exactly what the Session holds; the request proposal is
-              // realigned to it instead of the value being rewritten here.
-              claudeSessionTargets.set(agent.id, {
-                provider: actual.provider,
+              // A Claude-preset turn must run on the provider the Claude adapter
+              // is registered for. The user is free to pick a model from their
+              // own provider group — that is how a gateway model is named — but
+              // if that provider reaches preStep, DSH routes the turn to its own
+              // client and Claude Code never owns it: Bash degrades to the
+              // presentation mirror and answers "Claude Code owns execution of
+              // Bash". Reporting the claude provider under the same model name
+              // keeps the turn on the adapter while the bridge rewrites the
+              // upstream model, and leaves the session's own record untouched so
+              // the composer still shows the model the user picked.
+              const provider = (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(actual.provider)
+                ? actual.provider
+                : (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude'
+              const routed: Selection = {
+                provider,
                 model: actual.model,
                 ...(actual.reasoningEffort === undefined ? {} : { reasoningEffort: actual.reasoningEffort }),
-              })
-              return actual
+              }
+              claudeSessionTargets.set(agent.id, routed)
+              return routed
             },
           })
           Object.defineProperty(handle, 'select', {
@@ -692,11 +704,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             writable: true,
             value: function select(selection: Selection): unknown {
               if (selection === undefined || !isClaudePresetSession(agent)) return originalSelect(selection)
-              // A selection this plugin did not make is the user's: honour it
-              // verbatim and never touch it again, whichever provider it names.
-              // The gateway rows this plugin advertises are already `claude` rows
-              // (see backendModelRows), so a picked gateway model arrives here on
-              // the right provider and needs no rewriting.
+              // A selection this plugin did not make is the user's: record it and
+              // never rewrite it again, whichever provider it names. `current()`
+              // is where the provider is retargeted for the turn, so the stored
+              // record keeps the model the user actually picked.
               if (!internalSelectionWrite) {
                 userChosenSessions.add(agent.id)
                 claudeSessionTargets.set(agent.id, {
