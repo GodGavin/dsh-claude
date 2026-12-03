@@ -798,10 +798,17 @@ export async function resolveClaudeSessionEnv(
 
   const cliModel = resolveClaudeModelValue(liveConfig, model)
   const matched = findClaudeModelBackend(liveConfig, cliModel)
-  const backend = matched ?? liveBackends[0]
+  // Never fall back to an unrelated backend. A model this roster does not name
+  // belongs to a provider DSH serves itself — the built-in DeepSeek account most
+  // of all — and redirecting it to whichever gateway happens to be first sends
+  // the user's tokens to the wrong upstream: they see an answer, while their own
+  // account records no call at all. Returning undefined leaves the CLI on that
+  // provider's official route.
+  const backend = matched
   if (backend === undefined) {
     logger?.warn?.(
-      `dsh-claude: no modelBackend configured for claude model "${model}" -> "${cliModel}"; running without a backend override`,
+      `dsh-claude: no modelBackend matches claude model "${model}" -> "${cliModel}"; `
+      + 'leaving the route to the provider DSH already serves it from',
     )
     return undefined
   }
