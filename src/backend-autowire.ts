@@ -337,6 +337,34 @@ function claudeEnvFromBackend(baseURL: string, key: string, model: string, small
   }
 }
 
+/**
+ * Read one reference out of DSH's own credentials document.
+ *
+ * `ctx.credentials` is an optional seam: a Host that does not mount
+ * `dsh-credentials-local` still keeps the same references in
+ * `$DSH_HOME/.credentials.yaml`, and that file is what the user actually edited
+ * in Settings. Without this fallback key resolution degrades to
+ * `process.env` — which never holds a stored reference — so every gateway route
+ * silently disappears and the CLI runs in official mode, answering
+ * "Not logged in" and refusing every command.
+ *
+ * @param name - the reference to look up (`NUCTECHAI_API_KEY`).
+ * @returns the stored value, or undefined when the document or the key is absent.
+ */
+async function readCredentialRef(name: string): Promise<string | undefined> {
+  try {
+    const text = await readFile(dshHomePath('.credentials.yaml'), 'utf8')
+    // Parsed with the YAML reader rather than by hand: the document is
+    // user-edited, so quoting and comments must not defeat the lookup.
+    const yaml = await import('yaml') as { parse: (input: string) => unknown }
+    const document = yaml.parse(text) as { refs?: Record<string, unknown> } | null
+    const value = document?.refs?.[name]
+    return typeof value === 'string' && value !== '' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Resolve one credential reference through the Host first, then the ambient
  *  environment. A credential store that never answers must not wedge a turn. */
 async function resolveBackendKey(ctx: unknown, apiKeyEnv: string | undefined): Promise<string | undefined> {
@@ -357,8 +385,13 @@ async function resolveBackendKey(ctx: unknown, apiKeyEnv: string | undefined): P
       if (typeof value === 'string' && value !== '') return value
     }
   } catch {
-    /* Optional seam; fall through to the process environment. */
+    /* Optional seam; fall through to the stored references below. */
   }
+  // The Host's own document before the ambient environment: a stored reference
+  // lives here, and on a Host without the credentials plugin this is the only
+  // place it can be read from.
+  const stored = await readCredentialRef(apiKeyEnv)
+  if (stored !== undefined) return stored
   const value = process.env[apiKeyEnv]
   return typeof value === 'string' && value !== '' ? value : undefined
 }

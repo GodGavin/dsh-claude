@@ -51,7 +51,7 @@ import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
 import { claudeUserSettingsPath, discoverDshBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
-import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras, type ClaudeModelRow } from './model-catalog.ts'
+import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { PACKAGE_NAME, defaultPatchPath, migratePatchPackageName } from './patch-migration.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -289,30 +289,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ],
     ...defaultLimits,
   }
-  // The selector must be able to name every model a session can hold.
-  //
-  // A gateway model ("DeepSeek-V4-Flash") is routable — the bridge rewrites the
-  // upstream model — but it is not part of the CLI's own lineup, so a session
-  // holding `claude/DeepSeek-V4-Flash` has no row to render and the picker comes
-  // up blank. Advertising the backends' models as Claude rows gives each one a
-  // row; the id is the model name itself, which is exactly what the bridge
-  // needs, and `claudeModelValue` passes a non-lineup id through unchanged.
-  const backendModelRows = (): ClaudeModelRow[] => {
-    const rows: ClaudeModelRow[] = []
-    const seen = new Set<string>()
-    for (const backend of supervisorConfig.modelBackends ?? []) {
-      for (const model of backend.models ?? []) {
-        if (model === '' || seen.has(model)) continue
-        seen.add(model)
-        rows.push({ id: model, value: model, name: model, description: backend.provider })
-      }
-    }
-    return rows
-  }
-  // Read at call time rather than once here: `applySettingsOverrides` and a
-  // later config edit both mutate `supervisorConfig`, and the catalog is read
-  // again whenever DSH asks for the lineup.
-  setClaudeCatalogExtras(backendModelRows())
+  // The selector stays exactly the CLI's own lineup. A backend model advertised
+  // as a Claude row reads as a second, conflicting entry beside the provider it
+  // already belongs to, and users pick from their own provider's group anyway.
+  // Routing is handled underneath: the bridge decides the upstream model, and
+  // the credential is resolved per session.
+  setClaudeCatalogExtras([])
   // Settings overrides win over the plugin config; the supervisor reads the
   // shared config object on every admission and idle schedule, so updates take
   // effect without a restart. The renderer is not kept here: the adapter reads
