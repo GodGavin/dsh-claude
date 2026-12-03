@@ -57,6 +57,16 @@ interface ClaudeModelBackend {
   api?: string;
   smallModel?: string;
   models?: string[];
+  /** Read the credential from DSH's account service instead of an API key.
+   *
+   *  The built-in DeepSeek account authenticates with the signed-in OAuth grant,
+   *  handed over in the `x-dsh-auth-token` header and only for its own inference
+   *  origin. There is no environment variable and no API key to find, so a
+   *  backend of this kind resolves the token per request and asks the bridge to
+   *  present it. */
+  auth?: 'account-token';
+  /** Header carrying the account token; defaults to `x-dsh-auth-token`. */
+  authHeader?: string;
 }
 /** Cordis service this package publishes so a steered message can reach the
  *  turn a Claude session is running. That turn owns the only process that can

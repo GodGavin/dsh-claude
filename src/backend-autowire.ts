@@ -36,6 +36,16 @@ export interface ClaudeModelBackend {
   api?: string
   smallModel?: string
   models?: string[]
+  /** Read the credential from DSH's account service instead of an API key.
+   *
+   *  The built-in DeepSeek account authenticates with the signed-in OAuth grant,
+   *  handed over in the `x-dsh-auth-token` header and only for its own inference
+   *  origin. There is no environment variable and no API key to find, so a
+   *  backend of this kind resolves the token per request and asks the bridge to
+   *  present it. */
+  auth?: 'account-token'
+  /** Header carrying the account token; defaults to `x-dsh-auth-token`. */
+  authHeader?: string
 }
 
 /** The configuration slice this module reads. */
@@ -191,6 +201,19 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
   }
   const backends: ClaudeModelBackend[] = []
   const seen = new Set<string>()
+  // The built-in DeepSeek account is not in any profile file: DSH mounts it from
+  // its own bundle and authenticates with the signed-in grant. It is still a
+  // provider a Claude session may route to, so it is added explicitly. The
+  // bridge presents the grant in `x-dsh-auth-token`, which is the only shape the
+  // account service accepts.
+  seen.add(DEEPSEEK_ACCOUNT_PROVIDER)
+  backends.push({
+    provider: DEEPSEEK_ACCOUNT_PROVIDER,
+    baseURL: `${DEEPSEEK_ACCOUNT_ORIGIN}/anthropic`,
+    api: 'anthropic',
+    auth: 'account-token',
+    authHeader: 'x-dsh-auth-token',
+  })
   let defaultSelection: ClaudeDiscovery['defaultSelection']
   for (const profile of profiles) {
     for (const file of ['cordis.patch.yml', 'cordis.yml']) {
@@ -241,6 +264,10 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
 
 const ANTHROPIC_APIS = new Set(['anthropic', 'messages', 'anthropic-messages', 'anthropic-completions', 'claude', 'claude-messages'])
 const OPENAI_APIS = new Set(['openai', 'openai-chat', 'openai-completions', 'chat-completions'])
+
+/** The built-in account provider's id and the origin its grant is valid for. */
+const DEEPSEEK_ACCOUNT_PROVIDER = 'deepseek-account'
+const DEEPSEEK_ACCOUNT_ORIGIN = 'https://api.deepseek.com'
 
 function isAnthropicApi(api: string | undefined): boolean {
   const value = typeof api === 'string' ? api.trim().toLowerCase() : ''
@@ -360,6 +387,31 @@ async function readCredentialRef(name: string): Promise<string | undefined> {
     const document = yaml.parse(text) as { refs?: Record<string, unknown> } | null
     const value = document?.refs?.[name]
     return typeof value === 'string' && value !== '' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve the signed-in account token DSH holds for one inference origin.
+ *
+ * The account service hands the grant over only for its own origin, which is
+ * why the caller passes the real upstream URL rather than the local bridge. An
+ * unsigned or rejected account yields undefined and the route stays on the
+ * provider DSH already serves.
+ *
+ * @param ctx - context providing the optional account service.
+ * @param origin - the destination the token will be presented to.
+ * @returns the token, or undefined when no account authorizes that origin.
+ */
+async function resolveAccountToken(ctx: unknown, origin: string): Promise<string | undefined> {
+  try {
+    const account = (ctx as { get?: (name: string) => unknown } | undefined)?.get?.('deepseekAccount') as
+      | { resolveToken?: (url: string) => Promise<string | undefined> }
+      | undefined
+    if (account === undefined || typeof account.resolveToken !== 'function') return undefined
+    const token = await account.resolveToken(origin)
+    return typeof token === 'string' && token !== '' ? token : undefined
   } catch {
     return undefined
   }
@@ -617,6 +669,9 @@ export function startClaudeOpenAiBridge(
   key: string,
   logger: ClaudeBridgeLogger | undefined,
   forcedModel: string,
+  /** Header the upstream expects for this credential, plus whether the value is
+   *  an API key (sent as a bearer) or an account token (sent verbatim). */
+  auth: { header: string; scheme: 'bearer' | 'raw' } = { header: 'authorization', scheme: 'bearer' },
 ): Promise<ClaudeBridge> {
   const chatEndpoint = `${targetBaseURL.replace(/\/+$/, '')}/chat/completions`
   const server: Server = createServer((request, response) => {
@@ -682,9 +737,14 @@ export function startClaudeOpenAiBridge(
         recordBridgeEvent(`request model=${openAiBody.model} stream=${openAiBody.stream === true} messages=${openAiBody.messages.length} tools=${tools}`)
         logger?.info?.(`dsh-claude: bridge request model=${openAiBody.model} stream=${openAiBody.stream === true} messages=${openAiBody.messages.length} tools=${tools}`)
 
+        const authHeaders: Record<string, string> = key === ''
+          ? {}
+          : auth.scheme === 'raw'
+            ? { [auth.header]: key }
+            : { [auth.header]: `Bearer ${key}` }
         const upstream = await fetch(chatEndpoint, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', ...(key === '' ? {} : { authorization: `Bearer ${key}` }) },
+          headers: { 'content-type': 'application/json', ...authHeaders },
           body: JSON.stringify(openAiBody),
         })
 
@@ -820,11 +880,19 @@ export async function resolveClaudeSessionEnv(
       ? defaultUpstream.model
       : backend.models?.[0] ?? cliModel
 
-  const baseURL = backend.baseURL !== undefined && backend.baseURL !== ''
-    ? backend.baseURL
-    : backend.baseURLEnv !== undefined && backend.baseURLEnv !== ''
-      ? process.env[backend.baseURLEnv]
-      : undefined
+  // An account-authenticated backend names no endpoint and no key: the token is
+  // the signed-in grant and the endpoint is the account's own inference host.
+  const accountAuth = backend.auth === 'account-token'
+  const accountOrigin = DEEPSEEK_ACCOUNT_ORIGIN
+  const baseURL = accountAuth
+    ? backend.baseURL !== undefined && backend.baseURL !== ''
+      ? backend.baseURL
+      : `${accountOrigin}/anthropic`
+    : backend.baseURL !== undefined && backend.baseURL !== ''
+      ? backend.baseURL
+      : backend.baseURLEnv !== undefined && backend.baseURLEnv !== ''
+        ? process.env[backend.baseURLEnv]
+        : undefined
   if (typeof baseURL !== 'string' || baseURL === '') {
     logger?.warn?.(
       `dsh-claude: no baseURL for claude model "${cliModel}" (from "${model}"); `
@@ -834,9 +902,15 @@ export async function resolveClaudeSessionEnv(
   }
 
   const apiKeyEnv = backend.apiKeyEnv ?? ''
-  const key = await resolveBackendKey(ctx, apiKeyEnv)
+  const key = accountAuth
+    ? await resolveAccountToken(ctx, accountOrigin)
+    : await resolveBackendKey(ctx, apiKeyEnv)
   if (key === undefined) {
-    logger?.warn?.(`dsh-claude: credential for claude model "${cliModel}" (from "${model}") unresolved (apiKeyEnv="${apiKeyEnv}"); running without a backend override`)
+    logger?.warn?.(
+      accountAuth
+        ? `dsh-claude: the signed-in account does not authorize ${accountOrigin} for claude model "${cliModel}"; leaving the route to DSH`
+        : `dsh-claude: credential for claude model "${cliModel}" (from "${model}") unresolved (apiKeyEnv="${apiKeyEnv}"); running without a backend override`,
+    )
     return undefined
   }
 
@@ -845,6 +919,41 @@ export async function resolveClaudeSessionEnv(
   // request to force the bridge, so it always wins over both checks.
   const forced = backend.api === 'openai-bridge'
   const family = claudeBackendApiFamily(backend.api)
+  // An account backend speaks the Anthropic protocol natively, so it is reached
+  // directly — the OpenAI bridge would post to /chat/completions, which that
+  // endpoint does not serve. Its credential is the account grant, carried in a
+  // header of its own; the SDK forwards `ANTHROPIC_CUSTOM_HEADERS` verbatim, so
+  // that is how the grant reaches the origin it belongs to.
+  if (accountAuth) {
+    const headerName = backend.authHeader ?? 'x-dsh-auth-token'
+    logger?.info?.(`dsh-claude: auto-backend ${model} -> account anthropic @ ${baseURL}`)
+    const route: ClaudeRouteSnapshot = {
+      provider: backend.provider,
+      baseURL,
+      upstreamModel,
+      api: backend.api ?? '',
+      bridge: baseURL,
+      sessionModel: model,
+    }
+    lastRoute = route
+    // Built explicitly rather than through claudeEnvFromBackend: that helper
+    // always writes the credential into ANTHROPIC_API_KEY, and an account grant
+    // is not an API key — presenting it as one is what the CLI rejects. The grant
+    // travels in its own header instead.
+    return {
+      env: {
+        ...inheritedEnv(),
+        ANTHROPIC_BASE_URL: baseURL,
+        ANTHROPIC_MODEL: upstreamModel,
+        ANTHROPIC_SMALL_FAST_MODEL: backend.smallModel === undefined || backend.smallModel === '' ? upstreamModel : backend.smallModel,
+        ANTHROPIC_CUSTOM_HEADERS: `${headerName}: ${key}`,
+        ...(process.env.HOME === undefined ? { HOME: homedir() } : {}),
+        ...(process.env.USERPROFILE === undefined ? { USERPROFILE: homedir() } : {}),
+      },
+      route,
+    }
+  }
+
   if (!forced && family === 'anthropic') {
     logger?.info?.(`dsh-claude: auto-backend ${model} -> direct anthropic @ ${baseURL}`)
     const route: ClaudeRouteSnapshot = {
@@ -878,7 +987,13 @@ export async function resolveClaudeSessionEnv(
     }
   }
 
-  const bridge = await startClaudeOpenAiBridge(baseURL, key, logger, upstreamModel)
+  const bridge = await startClaudeOpenAiBridge(
+    baseURL,
+    key,
+    logger,
+    upstreamModel,
+    { header: 'authorization', scheme: 'bearer' },
+  )
   lifetime.signal.addEventListener('abort', bridge.close, { once: true })
   const route: ClaudeRouteSnapshot = {
     provider: backend.provider,
