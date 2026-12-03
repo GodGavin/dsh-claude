@@ -51,7 +51,7 @@ import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
 import { claudeUserSettingsPath, discoverDshBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
-import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
+import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras, type ClaudeModelRow } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { PACKAGE_NAME, defaultPatchPath, migratePatchPackageName } from './patch-migration.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -273,11 +273,27 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     idleTimeoutMs: config.idleTimeoutMs ?? 30 * 60 * 1_000,
     maxProcesses: config.maxProcesses ?? 4,
   }
-  // The selector stays exactly the CLI's own lineup: a backend model advertised
-  // as a Claude row reads as a second, conflicting entry and made the gateway's
-  // own row resolve to it. Routing stays invisible — the session keeps a Claude
-  // id and the bridge rewrites the upstream model.
-  setClaudeCatalogExtras([])
+  // The selector must be able to name every model a session can hold.
+  //
+  // A gateway model ("DeepSeek-V4-Flash") is routable — the bridge rewrites the
+  // upstream model — but it is not part of the CLI's own lineup, so a session
+  // holding `claude/DeepSeek-V4-Flash` has no row to render and the picker comes
+  // up blank. Advertising the backends' models as Claude rows gives each one a
+  // row; the id is the model name itself, which is exactly what the bridge
+  // needs, and `claudeModelValue` passes a non-lineup id through unchanged.
+  const backendModelRows = (): ClaudeModelRow[] => {
+    const rows: ClaudeModelRow[] = []
+    const seen = new Set<string>()
+    for (const backend of supervisorConfig.modelBackends ?? []) {
+      for (const model of backend.models ?? []) {
+        if (model === '' || seen.has(model)) continue
+        seen.add(model)
+        rows.push({ id: model, value: model, name: model, description: backend.provider })
+      }
+    }
+    return rows
+  }
+  setClaudeCatalogExtras(backendModelRows())
   // Every provider the profile configures becomes a bridge backend, so a Claude
   // session routes to it without the user repeating baseURL/apiKey/models in
   // this plugin's own config. Explicit `modelBackends` still wins by name.
@@ -693,35 +709,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               if (selection === undefined || !isClaudePresetSession(agent)) return originalSelect(selection)
               // A selection this plugin did not make is the user's: honour it
               // verbatim and never touch it again, whichever provider it names.
+              // The gateway rows this plugin advertises are already `claude` rows
+              // (see backendModelRows), so a picked gateway model arrives here on
+              // the right provider and needs no rewriting.
               if (!internalSelectionWrite) {
                 userChosenSessions.add(agent.id)
-                // The picker offers DSH's own providers next to the Claude
-                // lineup. Picking one is legitimate — it names the model the
-                // gateway should serve — but the SESSION must still run on the
-                // `claude` provider, because that is the only provider the
-                // Claude adapter is registered for. Keeping the foreign provider
-                // here sent the turn to DSH's own model client, where Claude Code
-                // owns no tools and Bash answers "Claude Code owns execution of
-                // Bash". The model name is preserved, so `resolveClaudeModelValue`
-                // still matches the backend and the bridge rewrites upstream.
-                const provider = (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(selection.provider)
-                  ? selection.provider
-                  : (CLAUDE_CODE_PROVIDER_IDS as readonly string[])[0] ?? 'claude'
                 claudeSessionTargets.set(agent.id, {
-                  provider,
+                  provider: selection.provider,
                   model: selection.model,
                   ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
                 })
-                if (provider !== selection.provider) {
-                  // Record the Claude route for this session, then stop: the
-                  // user's model choice stands, only its provider is retargeted.
-                  void recordClaudeSelection(
-                    agent,
-                    { provider, model: selection.model, ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }) },
-                    `retarget ${selection.provider}/${selection.model} -> ${provider} for ${agent.id}`,
-                  ).catch(() => undefined)
-                  return undefined
-                }
               }
               return originalSelect(selection)
             },
