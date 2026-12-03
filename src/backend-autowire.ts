@@ -260,6 +260,10 @@ function claudeEnvFromBackend(baseURL: string, key: string, model: string, small
     ANTHROPIC_AUTH_TOKEN: key,
     ANTHROPIC_MODEL: model,
     ANTHROPIC_SMALL_FAST_MODEL: smallModel === '' ? model : smallModel,
+    // Without a home directory the CLI cannot read ~/.claude.json and reports
+    // "Not logged in" even though the account is signed in.
+    ...(process.env.HOME === undefined ? { HOME: homedir() } : {}),
+    ...(process.env.USERPROFILE === undefined ? { USERPROFILE: homedir() } : {}),
   }
 }
 

@@ -1308,14 +1308,12 @@ export class ClaudeSupervisor {
     }
     const userQuestion = createUserQuestionBridge(this.#userQuestions, activeInteraction)
     const canUseTool = createPermissionBridge(this.#approval, activeInteraction, userQuestion, this.planFeedback)
-    // A gateway route replaces the whole auth/endpoint surface of the CLI, so it
-    // is resolved before the options are built: official mode yields nothing and
-    // leaves every value exactly as upstream sets it. The resolved env already
-    // carries the inherited process environment, because `Options.env` replaces
-    // the child environment instead of merging into it — dropping it started the
-    // CLI without PATH and broke every command inside a session.
+    // The credential seam hangs off the AGENT's context: that is where
+    // `ctx.credentials` is resolvable. Passing anything else silently reduces
+    // key resolution to `process.env`, which does not carry the profile's
+    // references, and the turn then fails with "Not logged in".
     const backendEnv = await resolveClaudeSessionEnv(
-      (this as unknown as { ctx?: unknown }).ctx,
+      agent.ctx,
       this.#config,
       model,
       this.#logger,
