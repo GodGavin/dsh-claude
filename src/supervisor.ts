@@ -480,8 +480,10 @@ export class ClaudeSupervisor {
   readonly #defaultPermissionMode: () => Promise<ClaudePermissionMode | undefined>
   readonly #permissionSelector: () => Promise<ClaudePermissionSelector>
   /** Where a process death is reported. The transcript keeps the failure; this
-   *  is what makes it findable afterwards. */
-  readonly #logger: { warn(message: string): void } | undefined
+   *  is what makes it findable afterwards. `info` carries the route decisions —
+   *  which backend a turn took — and is optional so a caller may supply only the
+   *  failure channel. */
+  readonly #logger: { warn(message: string): void; info?(message: string): void } | undefined
   readonly #hostJobs: ClaudeHostJobs | undefined
   readonly #contextWindows = new Map<string, number>()
   #disposed = false
@@ -512,7 +514,7 @@ export class ClaudeSupervisor {
     permissionSelector?: () => Promise<ClaudePermissionSelector>
     /** Where a process death is reported. The transcript keeps the failure;
      *  this is what makes it findable afterwards. */
-    logger?: { warn(message: string): void }
+    logger?: { warn(message: string): void; info?(message: string): void }
     /** Mirror of detached tasks into the Host's background-job list. */
     hostJobs?: ClaudeHostJobs
   }) {

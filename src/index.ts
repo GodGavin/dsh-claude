@@ -336,7 +336,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     permissionSelector: async () => permissionSelector,
     // A CLI that dies mid-turn is diagnosed from the log, not from the
     // conversation it was in the middle of.
-    logger: { warn: message => { ctx.logger.warn(message) } },
+    logger: {
+      warn: message => { ctx.logger.warn(message) },
+      // The route resolver reports which backend a turn took at info level.
+      // Passing only `warn` silently swallowed every one of those lines, which
+      // left the log with no evidence of the route at all.
+      info: message => { ctx.logger.info(message) },
+    },
     hostJobs: new ClaudeHostJobs(() => ctx.get('jobs'), message => { ctx.logger.warn(message) }),
   })
   // Which boot step failed decides what the Doctor reports: only a failed

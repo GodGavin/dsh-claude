@@ -490,6 +490,7 @@ declare class ClaudeSupervisor {
      *  this is what makes it findable afterwards. */
     logger?: {
       warn(message: string): void;
+      info?(message: string): void;
     };
     /** Mirror of detached tasks into the Host's background-job list. */
     hostJobs?: ClaudeHostJobs;
