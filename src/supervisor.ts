@@ -16,7 +16,7 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { AsyncQueue } from './async-queue.ts'
-import { claudeCliVisibleModel, readRouteMode, resolveClaudeSessionEnv, type ClaudeModelBackend } from './backend-autowire.ts'
+import { claudeCliVisibleModel, declaredContextWindow, readRouteMode, resolveClaudeSessionEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { DEFAULT_CLAUDE_RENDER_MODE, TASK_TOOL_NAMES, type ClaudeRenderMode } from './constants.ts'
 import {
   currentClaudeActivityCursor,
@@ -586,6 +586,18 @@ export class ClaudeSupervisor {
   }
 
   contextWindow(model: string): number | undefined {
+    // A window the composed profile declares wins over one the CLI reported.
+    // The CLI answers for the name it was handed, and a gateway model's name is
+    // not one it knows, so its figure is a default rather than the provider's
+    // real capacity.
+    for (const backend of this.#config.modelBackends ?? []) {
+      const declared = backend.contextWindows?.[model]
+      if (declared !== undefined && declared > 0) return declared
+    }
+    // Route resolution learns windows for providers whose adapter only becomes
+    // available after this plugin's config was built; that registry is live.
+    const learned = declaredContextWindow(model)
+    if (learned !== undefined) return learned
     return this.#contextWindows.get(model)
   }
 

@@ -67,6 +67,14 @@ interface ClaudeModelBackend {
   auth?: 'account-token';
   /** Header carrying the account token; defaults to `x-dsh-auth-token`. */
   authHeader?: string;
+  /** Declared context windows, per model id.
+   *
+   *  The CLI reports a window for the name it was handed, and for a gateway model
+   *  that name is not one it knows — so it answers with its own default and the
+   *  picker shows that instead of the window the provider actually serves. The
+   *  composed profile carries the real figure, so it is read here and preferred
+   *  over whatever the CLI guesses. */
+  contextWindows?: Record<string, number>;
 }
 /** Cordis service this package publishes so a steered message can reach the
  *  turn a Claude session is running. That turn owns the only process that can

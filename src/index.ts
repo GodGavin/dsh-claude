@@ -49,7 +49,7 @@ import { SessionRootLedger } from './session-root-ledger.ts'
 import { ReviewCommentStore } from './review-comments.ts'
 import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
-import { claudeUserSettingsPath, discoverDshBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
+import { claudeUserSettingsPath, discoverDshBackends, mergeClaudeBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
 import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
@@ -278,15 +278,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // this plugin's own config. Explicit `modelBackends` still wins by name.
   const discovered = await discoverDshBackends().catch(() => undefined)
   const explicitBackends = config.modelBackends ?? []
-  const discoveredBackends = discovered?.backends ?? []
-  const explicitProviders = new Set(explicitBackends.map(backend => backend.provider))
   const supervisorConfig = {
     executablePath: '',
     defaultModel: config.model ?? 'default',
-    modelBackends: [
-      ...explicitBackends,
-      ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
-    ],
+    modelBackends: await mergeClaudeBackends(ctx, explicitBackends, discovered?.backends ?? []),
     ...defaultLimits,
   }
   // The selector stays exactly the CLI's own lineup. A backend model advertised

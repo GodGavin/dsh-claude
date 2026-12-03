@@ -46,6 +46,14 @@ export interface ClaudeModelBackend {
   auth?: 'account-token'
   /** Header carrying the account token; defaults to `x-dsh-auth-token`. */
   authHeader?: string
+  /** Declared context windows, per model id.
+   *
+   *  The CLI reports a window for the name it was handed, and for a gateway model
+   *  that name is not one it knows — so it answers with its own default and the
+   *  picker shows that instead of the window the provider actually serves. The
+   *  composed profile carries the real figure, so it is read here and preferred
+   *  over whatever the CLI guesses. */
+  contextWindows?: Record<string, number>
 }
 
 /** The configuration slice this module reads. */
@@ -173,6 +181,31 @@ export function findClaudeModelBackend(config: ClaudeBackendConfig, model: strin
   return catchAll
 }
 
+/**
+ * Windows learned for gateway models, keyed by model id.
+ *
+ * `apply()` builds the supervisor's configuration once, and at that moment the
+ * Host may not have registered every adapter yet — the account provider in
+ * particular. Route resolution runs before each turn and always can, so it
+ * publishes what it learned here and the supervisor reads the live value instead
+ * of a snapshot taken too early.
+ */
+const declaredWindows = new Map<string, number>()
+
+/** Publish `contextWindows` from a backend list into the shared registry. */
+export function registerDeclaredWindows(backends: readonly ClaudeModelBackend[]): void {
+  for (const backend of backends) {
+    for (const [model, window] of Object.entries(backend.contextWindows ?? {})) {
+      if (typeof window === 'number' && window > 0) declaredWindows.set(model, window)
+    }
+  }
+}
+
+/** The window declared for one model by any backend seen so far. */
+export function declaredContextWindow(model: string): number | undefined {
+  return declaredWindows.get(model)
+}
+
 export interface ClaudeDiscovery {
   backends: ClaudeModelBackend[]
   defaultSelection?: { provider: string; model: string }
@@ -203,9 +236,8 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
   const seen = new Set<string>()
   // The built-in DeepSeek account is not in any profile file: DSH mounts it from
   // its own bundle and authenticates with the signed-in grant. It is still a
-  // provider a Claude session may route to, so it is added explicitly. The
-  // bridge presents the grant in `x-dsh-auth-token`, which is the only shape the
-  // account service accepts.
+  // provider a Claude session may route to, so it is added explicitly. Its roster
+  // and windows are filled from the Host later (see withAccountModels).
   seen.add(DEEPSEEK_ACCOUNT_PROVIDER)
   backends.push({
     provider: DEEPSEEK_ACCOUNT_PROVIDER,
@@ -215,6 +247,25 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
     authHeader: 'x-dsh-auth-token',
   })
   let defaultSelection: ClaudeDiscovery['defaultSelection']
+
+  /** Fold one declaration into the list, keeping what an earlier pass learned. */
+  const remember = (candidate: ClaudeModelBackend): void => {
+    if (typeof candidate?.provider !== 'string' || candidate.provider === '') return
+    const index = backends.findIndex(backend => backend.provider === candidate.provider)
+    if (index === -1) {
+      seen.add(candidate.provider)
+      backends.push(candidate)
+      return
+    }
+    const kept = backends[index]!
+    const merged: ClaudeModelBackend = { ...candidate, ...kept }
+    // Fields the richer pass supplied win over a bare repeat of the name.
+    if (kept.contextWindows === undefined && candidate.contextWindows !== undefined) merged.contextWindows = candidate.contextWindows
+    if ((kept.models === undefined || kept.models.length === 0) && candidate.models !== undefined) merged.models = candidate.models
+    if (kept.apiKeyEnv === undefined && candidate.apiKeyEnv !== undefined) merged.apiKeyEnv = candidate.apiKeyEnv
+    backends[index] = merged
+  }
+
   for (const profile of profiles) {
     for (const file of ['cordis.patch.yml', 'cordis.yml']) {
       let rows: unknown
@@ -224,36 +275,50 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
         continue
       }
       if (!Array.isArray(rows)) continue
-      for (const row of rows) {
-        if (row === null || typeof row !== 'object') continue
-        const record = row as { id?: unknown; config?: unknown }
-        const config = (record.config ?? {}) as Record<string, unknown>
-        for (const backend of Array.isArray(config.modelBackends) ? config.modelBackends : []) {
-          const candidate = backend as ClaudeModelBackend
-          if (typeof candidate?.provider !== 'string' || candidate.provider === '' || seen.has(candidate.provider)) continue
-          seen.add(candidate.provider)
-          backends.push(candidate)
-        }
-        const providers = config.providers
-        if (providers !== null && typeof providers === 'object') {
-          for (const [id, value] of Object.entries(providers as Record<string, unknown>)) {
-            if (seen.has(id) || value === null || typeof value !== 'object') continue
-            const provider = value as { baseURL?: unknown; apiKeyEnv?: unknown; models?: unknown }
-            if (typeof provider.baseURL !== 'string' || provider.baseURL === '') continue
-            const models = (Array.isArray(provider.models) ? provider.models : [])
-              .map(entry => (typeof entry === 'string' ? entry : (entry as { id?: unknown } | null)?.id))
-              .filter((entry): entry is string => typeof entry === 'string' && entry !== '')
-            seen.add(id)
-            backends.push({
-              provider: id,
-              baseURL: provider.baseURL,
-              apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
-              api: 'openai-bridge',
-              models,
-            })
+      const entries = rows.filter((row): row is { id?: unknown; config?: unknown } =>
+        row !== null && typeof row === 'object')
+      const configOf = (row: { config?: unknown }): Record<string, unknown> =>
+        (row.config ?? {}) as Record<string, unknown>
+
+      // Providers first: their rows carry each model's declared context window,
+      // while a `modelBackends` entry often repeats only the endpoint. Reading
+      // the latter first would claim the name and drop the windows.
+      for (const row of entries) {
+        const providers = configOf(row).providers
+        if (providers === null || typeof providers !== 'object') continue
+        for (const [id, value] of Object.entries(providers as Record<string, unknown>)) {
+          if (seen.has(id) || value === null || typeof value !== 'object') continue
+          const provider = value as { baseURL?: unknown; apiKeyEnv?: unknown; models?: unknown }
+          if (typeof provider.baseURL !== 'string' || provider.baseURL === '') continue
+          const modelEntries = Array.isArray(provider.models) ? provider.models : []
+          const models = modelEntries
+            .map(entry => (typeof entry === 'string' ? entry : (entry as { id?: unknown } | null)?.id))
+            .filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+          const contextWindows: Record<string, number> = {}
+          for (const entry of modelEntries) {
+            if (entry === null || typeof entry !== 'object') continue
+            const declared = entry as { id?: unknown; contextWindow?: unknown }
+            if (typeof declared.id !== 'string' || declared.id === '') continue
+            if (typeof declared.contextWindow !== 'number' || declared.contextWindow <= 0) continue
+            contextWindows[declared.id] = declared.contextWindow
           }
+          seen.add(id)
+          backends.push({
+            provider: id,
+            baseURL: provider.baseURL,
+            apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
+            api: 'openai-bridge',
+            models,
+            ...(Object.keys(contextWindows).length === 0 ? {} : { contextWindows }),
+          })
         }
-        if (record.id === 'agent-default-model' && typeof config.provider === 'string' && typeof config.model === 'string') {
+      }
+      for (const row of entries) {
+        for (const backend of Array.isArray(configOf(row).modelBackends) ? configOf(row).modelBackends as unknown[] : []) {
+          remember(backend as ClaudeModelBackend)
+        }
+        const config = configOf(row)
+        if (row.id === 'agent-default-model' && typeof config.provider === 'string' && typeof config.model === 'string') {
           defaultSelection = { provider: config.provider, model: config.model }
         }
       }
@@ -834,6 +899,87 @@ export interface ClaudeSessionEnvResult {
  * gateway is re-discovered on every entry creation so a provider added later is
  * routable without restarting DSH.
  */
+/**
+ * Fill an account backend's roster and declared windows from the Host.
+ *
+ * The account catalogue is served by DSH and changes with the release, so it
+ * cannot be tabulated here. Two things depend on it: routing needs the model ids
+ * to match by name, and the selector needs each model's window — the listing
+ * carries no window, only `resolveModelInfo` does, and the CLI's own report is
+ * for a name it knows, which a gateway model's name is not.
+ *
+ * @param ctx - context providing the optional `llm` service.
+ * @param backend - a backend that may need its roster filled in.
+ * @returns the backend enriched, or unchanged when it is not an account backend
+ *   or the Host cannot answer.
+ */
+export async function withAccountModels(ctx: unknown, backend: ClaudeModelBackend): Promise<ClaudeModelBackend> {
+  if (backend.auth !== 'account-token' || (backend.models?.length ?? 0) > 0) return backend
+  try {
+    const llm = (ctx as { get?: (name: string) => unknown } | undefined)?.get?.('llm') as
+      | {
+        listModels?: (provider: string) => Promise<readonly { id: string }[]>
+        resolveModelInfo?: (
+          provider: string,
+          model: string,
+          signal?: AbortSignal,
+        ) => Promise<{ context?: { contextWindow?: number } } | undefined>
+      }
+      | undefined
+    const listed = await llm?.listModels?.(backend.provider)
+    const models = (listed ?? []).map(model => model.id).filter(id => typeof id === 'string' && id !== '')
+    if (models.length === 0) return backend
+    const contextWindows: Record<string, number> = {}
+    for (const id of models) {
+      try {
+        const info = await llm?.resolveModelInfo?.(backend.provider, id)
+        const window = info?.context?.contextWindow
+        if (typeof window === 'number' && window > 0) contextWindows[id] = window
+      } catch {
+        /* A model that will not resolve simply has no declared window. */
+      }
+    }
+    return {
+      ...backend,
+      models,
+      ...(Object.keys(contextWindows).length === 0 ? {} : { contextWindows }),
+    }
+  } catch {
+    return backend
+  }
+}
+
+/**
+ * Merge an explicit backend list with the discovered one.
+ *
+ * An explicit entry wins by name, but only for the fields it states: the
+ * profile's own provider row is where each model's context window is written,
+ * and an explicit entry that lists the same models without repeating that number
+ * must not erase it — the selector would then have no window to show.
+ *
+ * @param ctx - context providing the optional `llm` service.
+ * @param explicit - this plugin's configured backends.
+ * @param discovered - backends read (and enriched) from the profile.
+ * @returns the ordered backend list the session actually routes against.
+ */
+export async function mergeClaudeBackends(
+  ctx: unknown,
+  explicit: readonly ClaudeModelBackend[],
+  discovered: readonly ClaudeModelBackend[],
+): Promise<ClaudeModelBackend[]> {
+  const enriched = await Promise.all(discovered.map(backend => withAccountModels(ctx, backend)))
+  const explicitProviders = new Set(explicit.map(backend => backend.provider))
+  const byProvider = new Map(enriched.map(backend => [backend.provider, backend]))
+  const mergedExplicit = explicit.map(backend => {
+    const found = byProvider.get(backend.provider)
+    if (found === undefined || backend.contextWindows !== undefined || found.contextWindows === undefined) return backend
+    return { ...backend, contextWindows: found.contextWindows }
+  })
+  const merged = [...mergedExplicit, ...enriched.filter(backend => !explicitProviders.has(backend.provider))]
+  registerDeclaredWindows(merged)
+  return merged
+}
+
 export async function resolveClaudeSessionEnv(
   ctx: unknown,
   config: ClaudeBackendConfig,
@@ -847,34 +993,9 @@ export async function resolveClaudeSessionEnv(
   const explicit = config.modelBackends ?? []
   const explicitProviders = new Set(explicit.map(backend => backend.provider))
 
-  /**
-   * Fill in the account backend's roster from the Host that owns it.
-   *
-   * The account catalogue is served by DSH and changes with the release, so it
-   * cannot be tabulated here. Without a roster, `findClaudeModelBackend` never
-   * matches an account model by name — only the catch-all could claim it, and
-   * any other rosterless backend wins that race first.
-   */
-  const withAccountModels = async (backend: ClaudeModelBackend): Promise<ClaudeModelBackend> => {
-    if (backend.auth !== 'account-token' || (backend.models?.length ?? 0) > 0) return backend
-    try {
-      const llm = (ctx as { get?: (name: string) => unknown } | undefined)?.get?.('llm') as
-        | { listModels?: (provider: string) => Promise<readonly { id: string }[]> }
-        | undefined
-      const listed = await llm?.listModels?.(backend.provider)
-      const models = (listed ?? []).map(model => model.id).filter(id => typeof id === 'string' && id !== '')
-      return models.length === 0 ? backend : { ...backend, models }
-    } catch {
-      return backend
-    }
-  }
-  const discoveredBackends = await Promise.all(
-    (discovered?.backends ?? []).map(withAccountModels),
-  )
-  const liveBackends = [
-    ...explicit,
-    ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
-  ]
+  // Discovery enrichment and the explicit/discovered merge live in one place so
+  // apply() and route resolution cannot drift apart.
+  const liveBackends = await mergeClaudeBackends(ctx, explicit, discovered?.backends ?? [])
   const liveConfig: ClaudeBackendConfig = {
     ...config,
     modelBackends: liveBackends,
@@ -971,6 +1092,13 @@ export async function resolveClaudeSessionEnv(
         ANTHROPIC_BASE_URL: baseURL,
         ANTHROPIC_MODEL: upstreamModel,
         ANTHROPIC_SMALL_FAST_MODEL: backend.smallModel === undefined || backend.smallModel === '' ? upstreamModel : backend.smallModel,
+        // A placeholder is required, not cosmetic: with no key at all the CLI
+        // runs its OAuth check before building the request and answers
+        // "Not logged in · Please run /login" without ever sending it, so the
+        // custom header below would never leave the process. The origin ignores
+        // this value — the account grant is what authorises the call — so a
+        // literal placeholder is the correct thing to hand it.
+        ANTHROPIC_API_KEY: 'dsh-account-token',
         ANTHROPIC_CUSTOM_HEADERS: `${headerName}: ${key}`,
         ...(process.env.HOME === undefined ? { HOME: homedir() } : {}),
         ...(process.env.USERPROFILE === undefined ? { USERPROFILE: homedir() } : {}),
