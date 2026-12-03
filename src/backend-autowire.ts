@@ -136,7 +136,10 @@ export function resolveClaudeModelValue(config: ClaudeBackendConfig, model: stri
   if (canonical !== model) return canonical
   for (const backend of config.modelBackends ?? []) {
     for (const entry of backend.models ?? []) {
-      if (entry === model) return entry
+      // The selector advertises an alias ("DeepSeek") while the backend roster
+      // carries the upstream id ("DeepSeek-V4-Flash"); match both spellings or
+      // the route silently falls through to whichever backend comes first.
+      if (entry === model || claudeAliasOf(entry) === model) return entry
     }
   }
   return model
@@ -146,10 +149,13 @@ export function resolveClaudeModelValue(config: ClaudeBackendConfig, model: stri
  *  not name it. A backend without a `models` list acts as a catch-all. */
 export function findClaudeModelBackend(config: ClaudeBackendConfig, model: string): ClaudeModelBackend | undefined {
   let catchAll: ClaudeModelBackend | undefined
+  // Compare the resolved spelling too: the session may hold the alias while the
+  // roster holds the upstream id.
+  const candidates = [model, resolveClaudeModelValue(config, model)]
   for (const backend of config.modelBackends ?? []) {
     if (backend.provider === 'claude') continue
     if (Array.isArray(backend.models) && backend.models.length > 0) {
-      if (backend.models.includes(model)) return backend
+      if (candidates.some(candidate => backend.models?.includes(candidate) === true)) return backend
     } else if (catchAll === undefined) {
       catchAll = backend
     }
@@ -233,10 +239,74 @@ export async function discoverDshBackends(): Promise<ClaudeDiscovery | undefined
   return { backends, ...(defaultSelection === undefined ? {} : { defaultSelection }) }
 }
 
-const ANTHROPIC_APIS = new Set(['anthropic', 'messages'])
+const ANTHROPIC_APIS = new Set(['anthropic', 'messages', 'anthropic-messages', 'anthropic-completions', 'claude', 'claude-messages'])
+const OPENAI_APIS = new Set(['openai', 'openai-chat', 'openai-completions', 'chat-completions'])
 
 function isAnthropicApi(api: string | undefined): boolean {
-  return ANTHROPIC_APIS.has(typeof api === 'string' ? api.trim().toLowerCase() : '')
+  const value = typeof api === 'string' ? api.trim().toLowerCase() : ''
+  return ANTHROPIC_APIS.has(value)
+}
+
+/** Whether a configured `api` names the Anthropic protocol at all (either
+ *  family), so an unrecognised value can be treated as OpenAI-compatible. */
+function claudeBackendApiFamily(api: string | undefined): 'anthropic' | 'openai' | 'unknown' {
+  const value = typeof api === 'string' ? api.trim().toLowerCase() : ''
+  if (ANTHROPIC_APIS.has(value)) return 'anthropic'
+  if (OPENAI_APIS.has(value)) return 'openai'
+  return 'unknown'
+}
+
+/**
+ * The alias a CLI id is advertised under in the selector.
+ *
+ * `DeepSeek-V4-Flash` -> `DeepSeek`, `GLM-5.3-Flash` -> `GLM`. The catalog uses
+ * the same rule, so a session holding the alias still matches the roster entry
+ * that spells the full upstream id.
+ */
+function claudeAliasOf(value: string): string {
+  const wide = /\[1m\]/iu.test(value)
+  const bare = value.replace(/\[1m\]/iu, '').replace(/^claude-/iu, '')
+  const family = bare.split('-').find(segment => !/^\d+$/u.test(segment)) ?? bare
+  return wide ? `${family}[1m]` : family
+}
+
+/**
+ * Whether an OpenAI-protocol gateway also answers the Anthropic Messages path.
+ *
+ * Many gateways speak both. Answering natively means the turn can skip the local
+ * bridge entirely, which is both faster and closer to what the CLI expects.
+ * 404/405/501 clearly say "not Anthropic"; an auth, rate-limit or validation
+ * error proves the protocol was understood. An unreachable probe assumes
+ * Anthropic so a known-good gateway is never masked by a flaky probe.
+ */
+async function claudeProbeAnthropic(baseURL: string, key: string | undefined, model: string): Promise<boolean> {
+  const endpoint = `${baseURL.replace(/\/+$/, '')}/messages`
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => { controller.abort() }, 5_000)
+    timer.unref?.()
+    let response: Response
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(key === undefined ? {} : { authorization: `Bearer ${key}`, 'x-api-key': key }),
+        },
+        body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
+        signal: controller.signal,
+      })
+    } finally {
+      clearTimeout(timer)
+    }
+    if (response.status === 404 || response.status === 405 || response.status === 501) return false
+    const text = await response.text()
+    if (response.status >= 200 && response.status < 300) return true
+    if (text !== '' && (/anthropic|messages api/iu.test(text) || /"type"\s*:\s*"error"/u.test(text))) return true
+    return false
+  } catch {
+    return true
+  }
 }
 
 /** The inherited process environment with undefined entries dropped.
@@ -697,7 +767,9 @@ export async function resolveClaudeSessionEnv(
   const matched = findClaudeModelBackend(liveConfig, cliModel)
   const backend = matched ?? liveBackends[0]
   if (backend === undefined) {
-    logger?.warn?.(`dsh-claude: no modelBackend configured for claude model "${model}"; running without a backend override`)
+    logger?.warn?.(
+      `dsh-claude: no modelBackend configured for claude model "${model}" -> "${cliModel}"; running without a backend override`,
+    )
     return undefined
   }
 
@@ -714,7 +786,10 @@ export async function resolveClaudeSessionEnv(
       ? process.env[backend.baseURLEnv]
       : undefined
   if (typeof baseURL !== 'string' || baseURL === '') {
-    logger?.warn?.(`dsh-claude: no baseURL for claude model "${cliModel}" (from "${model}")`)
+    logger?.warn?.(
+      `dsh-claude: no baseURL for claude model "${cliModel}" (from "${model}"); `
+      + `add a modelBackends entry (baseURLEnv ${backend.baseURLEnv === undefined || backend.baseURLEnv === '' ? 'not set' : backend.baseURLEnv})`,
+    )
     return undefined
   }
 
@@ -725,7 +800,12 @@ export async function resolveClaudeSessionEnv(
     return undefined
   }
 
-  if (isAnthropicApi(backend.api)) {
+  // A gateway that speaks the Anthropic protocol natively needs no local
+  // translation: point the CLI straight at it. `openai-bridge` is an explicit
+  // request to force the bridge, so it always wins over both checks.
+  const forced = backend.api === 'openai-bridge'
+  const family = claudeBackendApiFamily(backend.api)
+  if (!forced && family === 'anthropic') {
     logger?.info?.(`dsh-claude: auto-backend ${model} -> direct anthropic @ ${baseURL}`)
     const route: ClaudeRouteSnapshot = {
       provider: backend.provider,
@@ -741,8 +821,23 @@ export async function resolveClaudeSessionEnv(
       route,
     }
   }
+  if (!forced && await claudeProbeAnthropic(baseURL, key, upstreamModel)) {
+    logger?.info?.(`dsh-claude: auto-backend ${model} -> direct anthropic @ ${baseURL} (probe ok)`)
+    const route: ClaudeRouteSnapshot = {
+      provider: backend.provider,
+      baseURL,
+      upstreamModel,
+      api: backend.api ?? '',
+      bridge: baseURL,
+      sessionModel: model,
+    }
+    lastRoute = route
+    return {
+      env: { ...inheritedEnv(), ...claudeEnvFromBackend(baseURL, key, upstreamModel, backend.smallModel ?? '') },
+      route,
+    }
+  }
 
-  const forced = backend.api === 'openai-bridge'
   const bridge = await startClaudeOpenAiBridge(baseURL, key, logger, upstreamModel)
   lifetime.signal.addEventListener('abort', bridge.close, { once: true })
   const route: ClaudeRouteSnapshot = {

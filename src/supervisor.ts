@@ -867,6 +867,9 @@ export class ClaudeSupervisor {
       entry.model = model
     }
     if (model !== entry.model || (mode !== entry.thinkingMode && !switchedLive)) {
+      this.#logger?.warn(
+        `dsh-claude: recreating the CLI for ${sessionId}: model ${entry.model} -> ${model}, thinking ${entry.thinkingMode} -> ${mode}`,
+      )
       this.#entries.delete(sessionId)
       await this.#disposeEntry(entry, 'model or effort switch')
       if (createdForRequest === entry) createdForRequest = undefined
