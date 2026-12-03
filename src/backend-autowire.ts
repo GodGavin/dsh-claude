@@ -846,9 +846,34 @@ export async function resolveClaudeSessionEnv(
   const discovered = await discoverDshBackends().catch(() => undefined)
   const explicit = config.modelBackends ?? []
   const explicitProviders = new Set(explicit.map(backend => backend.provider))
+
+  /**
+   * Fill in the account backend's roster from the Host that owns it.
+   *
+   * The account catalogue is served by DSH and changes with the release, so it
+   * cannot be tabulated here. Without a roster, `findClaudeModelBackend` never
+   * matches an account model by name — only the catch-all could claim it, and
+   * any other rosterless backend wins that race first.
+   */
+  const withAccountModels = async (backend: ClaudeModelBackend): Promise<ClaudeModelBackend> => {
+    if (backend.auth !== 'account-token' || (backend.models?.length ?? 0) > 0) return backend
+    try {
+      const llm = (ctx as { get?: (name: string) => unknown } | undefined)?.get?.('llm') as
+        | { listModels?: (provider: string) => Promise<readonly { id: string }[]> }
+        | undefined
+      const listed = await llm?.listModels?.(backend.provider)
+      const models = (listed ?? []).map(model => model.id).filter(id => typeof id === 'string' && id !== '')
+      return models.length === 0 ? backend : { ...backend, models }
+    } catch {
+      return backend
+    }
+  }
+  const discoveredBackends = await Promise.all(
+    (discovered?.backends ?? []).map(withAccountModels),
+  )
   const liveBackends = [
     ...explicit,
-    ...(discovered?.backends ?? []).filter(backend => !explicitProviders.has(backend.provider)),
+    ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
   ]
   const liveConfig: ClaudeBackendConfig = {
     ...config,
