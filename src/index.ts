@@ -14,7 +14,7 @@ import { CLAUDE_CODE_PRESET_ID, CLAUDE_CODE_PROVIDER_IDS, CLAUDE_STEERING_SERVIC
 import { CLAUDE_COMMANDS_SERVICE, projectClaudeCommands, type ClaudeAgentCommandService, type ClaudeCommandView } from './command-bridge.ts'
 import { ClaudeSidecarRepository } from './sidecar.ts'
 import { resolveClaudeExecutable } from './executable.ts'
-import { ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, type ClaudeSteeringOutcome, type ClaudeSteeringService } from './supervisor.ts'
+import { ClaudeProcessLimitError, ClaudeSupervisor, ClaudeTurnBusyError, type ClaudeSteeringOutcome, type ClaudeSteeringService, type ClaudeThinkingMode } from './supervisor.ts'
 import { mountClaudeSteering } from './steering.ts'
 import { createClaudeCodeAdapter } from './adapter.ts'
 import { claudeBridgeDiagnostics, registerClaudeDoctorRoutes, type ClaudeBootFailure, type ClaudeBridgeDiagnostic } from './doctor-routes.ts'
@@ -775,11 +775,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       })
 
       /** Start a Claude session's CLI while the user is still typing. */
-      const prewarmClaude = (agent: { id: string }, model?: string): void => {
+      const prewarmClaude = (agent: { id: string }, model?: string, thinkingMode?: ClaudeThinkingMode): void => {
         void readRouteMode().then(mode => {
           if (mode !== 'gateway') return undefined
-          return supervisor.warm(agent as never, model)
+          return supervisor.warm(agent as never, model, thinkingMode)
         }).catch(() => undefined)
+      }
+
+      /** The effort level the session's live selection carries, if any. */
+      const thinkingModeFor = (agent: { model?: unknown }): ClaudeThinkingMode | undefined => {
+        try {
+          const current = (agent.model as { current?: () => { reasoningEffort?: string } | undefined } | undefined)?.current?.()
+          const effort = current?.reasoningEffort
+          return effort === undefined ? undefined : (effort as ClaudeThinkingMode)
+        } catch {
+          return undefined
+        }
       }
 
       /** Preselect the Claude route once per session, before preStep freezes it. */
@@ -792,7 +803,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           // session: re-checking on every insertion is what snapped the composer
           // back to a Claude row after each turn.
           if (userChosenSessions.has(agent.id) || initializedSessions.has(agent.id)) {
-            prewarmClaude(agent)
+            prewarmClaude(agent, undefined, thinkingModeFor(agent))
             return
           }
           const handle = agentOf(agent.id)?.model as
@@ -810,7 +821,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             && (CLAUDE_CODE_PROVIDER_IDS as readonly string[]).includes(current.provider)
             && typeof current.model === 'string' && current.model !== '') {
             initializedSessions.add(agent.id)
-            prewarmClaude(agent, current.model)
+            prewarmClaude(agent, current.model, thinkingModeFor(agent))
             return
           }
           const target = claudeGuardTargetFor(current)
@@ -839,7 +850,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       // frozen choice is Claude on every turn, fresh or resumed.
       const stopInbox = ctx.on('agent/inbox/inserted', ({ agent }) => {
         ensureClaude(agent as never)
-        prewarmClaude(agent as never)
+        prewarmClaude(agent as never, undefined, thinkingModeFor(agent as never))
       })
       const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
       const stopSelected = onPresetSelected('agent-preset/selected', (sessionId, preset) => {

@@ -517,7 +517,7 @@ declare class ClaudeSupervisor {
    * cost off the critical path. Best effort: any failure leaves the normal
    * on-demand path untouched.
    */
-  warm(agent: Agent, model?: string): Promise<void>;
+  warm(agent: Agent, model?: string, thinkingMode?: ClaudeThinkingMode): Promise<void>;
   runTurn(request: ClaudeTurnRequest): Promise<AsyncIterable<ClaudeTurnStreamEvent>>;
   limitsChanged(): void;
   disposeSession(sessionId: string, reason?: string): Promise<void>;

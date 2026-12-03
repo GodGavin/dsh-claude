@@ -646,7 +646,7 @@ export class ClaudeSupervisor {
    * cost off the critical path. Best effort: any failure leaves the normal
    * on-demand path untouched.
    */
-  async warm(agent: Agent, model?: string): Promise<void> {
+  async warm(agent: Agent, model?: string, thinkingMode?: ClaudeThinkingMode): Promise<void> {
     if (this.#disposed) return
     const sessionId = agent.id
     const existing = this.#entries.get(sessionId)
@@ -657,7 +657,11 @@ export class ClaudeSupervisor {
     try {
       await this.#makeRoom()
       const cancellation = new AbortController()
-      const entry = await this.#createEntry(agent, model ?? this.#config.defaultModel, undefined, undefined, cancellation.signal)
+      // Carry the effort level the session will actually ask for. Warming with
+      // `undefined` and then receiving a concrete level makes the admission
+      // check see a mismatch and dispose the process it just paid to start, so
+      // the first turn pays the cold start on top of the warm-up.
+      const entry = await this.#createEntry(agent, model ?? this.#config.defaultModel, thinkingMode, undefined, cancellation.signal)
       this.#entries.set(sessionId, entry)
       this.#armIdleTimer(entry)
       this.#logger?.warn(`dsh-claude: pre-warmed the CLI for ${sessionId}`)
