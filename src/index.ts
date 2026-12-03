@@ -273,6 +273,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     idleTimeoutMs: config.idleTimeoutMs ?? 30 * 60 * 1_000,
     maxProcesses: config.maxProcesses ?? 4,
   }
+  // Every provider the profile configures becomes a bridge backend, so a Claude
+  // session routes to it without the user repeating baseURL/apiKey/models in
+  // this plugin's own config. Explicit `modelBackends` still wins by name.
+  const discovered = await discoverDshBackends().catch(() => undefined)
+  const explicitBackends = config.modelBackends ?? []
+  const discoveredBackends = discovered?.backends ?? []
+  const explicitProviders = new Set(explicitBackends.map(backend => backend.provider))
+  const supervisorConfig = {
+    executablePath: '',
+    defaultModel: config.model ?? 'default',
+    modelBackends: [
+      ...explicitBackends,
+      ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
+    ],
+    ...defaultLimits,
+  }
   // The selector must be able to name every model a session can hold.
   //
   // A gateway model ("DeepSeek-V4-Flash") is routable — the bridge rewrites the
@@ -293,23 +309,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     return rows
   }
+  // Read at call time rather than once here: `applySettingsOverrides` and a
+  // later config edit both mutate `supervisorConfig`, and the catalog is read
+  // again whenever DSH asks for the lineup.
   setClaudeCatalogExtras(backendModelRows())
-  // Every provider the profile configures becomes a bridge backend, so a Claude
-  // session routes to it without the user repeating baseURL/apiKey/models in
-  // this plugin's own config. Explicit `modelBackends` still wins by name.
-  const discovered = await discoverDshBackends().catch(() => undefined)
-  const explicitBackends = config.modelBackends ?? []
-  const discoveredBackends = discovered?.backends ?? []
-  const explicitProviders = new Set(explicitBackends.map(backend => backend.provider))
-  const supervisorConfig = {
-    executablePath: '',
-    defaultModel: config.model ?? 'default',
-    modelBackends: [
-      ...explicitBackends,
-      ...discoveredBackends.filter(backend => !explicitProviders.has(backend.provider)),
-    ],
-    ...defaultLimits,
-  }
   // Settings overrides win over the plugin config; the supervisor reads the
   // shared config object on every admission and idle schedule, so updates take
   // effect without a restart. The renderer is not kept here: the adapter reads
