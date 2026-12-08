@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CLAUDE_ROUTE_MODE_PATH, CLAUDE_RUNTIME_STATUS_PATH } from '../constants.ts'
+import { CLAUDE_MODEL_ROSTER_PATH, CLAUDE_ROUTE_MODE_PATH, CLAUDE_RUNTIME_STATUS_PATH } from '../constants.ts'
 import * as styles from './styles.ts'
 import { PluginRequestError, pluginRead, pluginWrite } from './plugin-transport.ts'
 
@@ -84,6 +84,28 @@ export function ClaudeRuntimeStatus() {
     }
   }, [report?.routeMode])
 
+  const [refreshed, setRefreshed] = useState<string | undefined>(undefined)
+  // Re-reads the models configured in DSH and republishes them on this gateway.
+  // The gateway roster is exactly that list -- it is never the upstream's full
+  // catalogue -- so this is the button to press after adding a model in Settings.
+  const refreshModels = useCallback(async (): Promise<void> => {
+    setBusy(true)
+    setFailure(undefined)
+    setRefreshed(undefined)
+    try {
+      const payload = await pluginWrite<unknown>(CLAUDE_MODEL_ROSTER_PATH, 'fast', undefined, { method: 'POST' })
+      const models = (payload as { models?: unknown } | undefined)?.models
+      const count = Array.isArray(models) ? models.length : 0
+      setRefreshed(`已同步 ${String(count)} 个模型`)
+      const next = await pluginRead<unknown>(CLAUDE_RUNTIME_STATUS_PATH, 'fast')
+      if (isClaudeRuntimeReport(next)) setReport(next)
+    } catch (cause) {
+      setFailure(failureText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
   const official = report?.routeMode === 'official'
   const backends = report?.backends ?? []
   const hints = report?.hints ?? []
@@ -114,6 +136,17 @@ export function ClaudeRuntimeStatus() {
         <p style={styles.settingsBody}>
           切换后对新建会话生效；正在运行的会话需重新发起才会换用新模式。
         </p>
+        <button
+          type="button"
+          style={styles.button}
+          disabled={busy}
+          onClick={() => { void refreshModels() }}
+        >
+          刷新模型列表
+        </button>
+        {refreshed === undefined ? null : (
+          <p style={styles.settingsBody}>{refreshed}</p>
+        )}
         <button
           type="button"
           style={styles.button}

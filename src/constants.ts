@@ -51,6 +51,8 @@ export const CLAUDE_GLOBAL_SETTINGS_PATH = '/plugins/dsh-claude/settings/global'
 export const CLAUDE_ROUTE_MODE_PATH = '/plugins/dsh-claude/route-mode'
 /** The cheap, pollable snapshot the runtime page renders. */
 export const CLAUDE_RUNTIME_STATUS_PATH = '/plugins/dsh-claude/status'
+/** Re-read the models configured in DSH and republish them on the Claude gateway. */
+export const CLAUDE_MODEL_ROSTER_PATH = '/plugins/dsh-claude/model-roster'
 export const CLAUDE_REPOSITORY_SETUP_PATH = '/plugins/dsh-claude/repository/setup'
 export const CLAUDE_REPOSITORY_ACTION_PATH = '/plugins/dsh-claude/repository/action'
 export const CLAUDE_REVIEW_COMMENT_PATH = '/plugins/dsh-claude/review-comments'

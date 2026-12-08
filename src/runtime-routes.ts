@@ -21,6 +21,7 @@ import { CLAUDE_ROUTE_MODE_PATH, CLAUDE_RUNTIME_STATUS_PATH } from './constants.
 import {
   claudeUserSettingsPath,
   discoverDshBackends,
+  mergeClaudeBackends,
   lastClaudeRoute,
   readRouteMode,
   recentBridgeEvents,
@@ -51,13 +52,19 @@ export interface ClaudeRuntimeRouteDeps {
   snapshots: () => ReadonlyArray<{ state: string }>
 }
 
-/** De-duplicate the explicit roster against the discovered one, keeping the
- *  explicit entry when both name the same provider. */
-async function knownBackends(config: ClaudeBackendConfig): Promise<ClaudeModelBackend[]> {
+/**
+ * The roster this page shows, built the same way the router builds it.
+ *
+ * This used to de-duplicate by hand and keep the explicit entry, so the page
+ * rendered the "modelBackends" list captured when the Host started: a model
+ * deleted in DSH stayed on screen while the router had already stopped using it.
+ * Sharing mergeClaudeBackends keeps the page and the router from disagreeing,
+ * and that merge is the one that prefers the live DSH roster.
+ */
+async function knownBackends(ctx: Context, config: ClaudeBackendConfig): Promise<ClaudeModelBackend[]> {
   const explicit = config.modelBackends ?? []
-  const explicitProviders = new Set(explicit.map(backend => backend.provider))
   const discovered = (await discoverDshBackends().catch(() => undefined))?.backends ?? []
-  return [...explicit, ...discovered.filter(backend => !explicitProviders.has(backend.provider))]
+  return mergeClaudeBackends(ctx, explicit, discovered)
 }
 
 /**
@@ -65,9 +72,9 @@ async function knownBackends(config: ClaudeBackendConfig): Promise<ClaudeModelBa
  * failure in the field, so the page states them instead of leaving the log to
  * be read.
  */
-async function runtimeHints(config: ClaudeBackendConfig): Promise<string[]> {
+async function runtimeHints(ctx: Context, config: ClaudeBackendConfig): Promise<string[]> {
   const hints: string[] = []
-  if ((await knownBackends(config)).length === 0) {
+  if ((await knownBackends(ctx, config)).length === 0) {
     hints.push('未发现第三方模型后端：请在 DSH 中配置 provider，或显式填写 llm-claude 的 modelBackends。')
   }
   try {
@@ -127,7 +134,7 @@ export function registerClaudeRuntimeRoutes(ctx: Context, deps: ClaudeRuntimeRou
     budget: 'fast',
     handler: async () => {
       const snapshots = deps.snapshots()
-      const backends = await knownBackends(deps.config)
+      const backends = await knownBackends(ctx, deps.config)
       return {
         status: 200,
         value: {
@@ -140,7 +147,7 @@ export function registerClaudeRuntimeRoutes(ctx: Context, deps: ClaudeRuntimeRou
             models: backend.models ?? [],
           })),
           lastRoute: lastClaudeRoute() ?? null,
-          hints: await runtimeHints(deps.config),
+          hints: await runtimeHints(ctx, deps.config),
           events: recentBridgeEvents(),
           processes: {
             count: snapshots.length,

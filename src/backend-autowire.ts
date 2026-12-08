@@ -443,7 +443,7 @@ function claudeEnvFromBackend(baseURL: string, key: string, model: string, small
  * @param name - the reference to look up (`NUCTECHAI_API_KEY`).
  * @returns the stored value, or undefined when the document or the key is absent.
  */
-async function readCredentialRef(name: string): Promise<string | undefined> {
+export async function readCredentialRef(name: string): Promise<string | undefined> {
   try {
     const text = await readFile(dshHomePath('.credentials.yaml'), 'utf8')
     // Parsed with the YAML reader rather than by hand: the document is
@@ -972,8 +972,22 @@ export async function mergeClaudeBackends(
   const byProvider = new Map(enriched.map(backend => [backend.provider, backend]))
   const mergedExplicit = explicit.map(backend => {
     const found = byProvider.get(backend.provider)
-    if (found === undefined || backend.contextWindows !== undefined || found.contextWindows === undefined) return backend
-    return { ...backend, contextWindows: found.contextWindows }
+    if (found === undefined) return backend
+    // The roster belongs to the user's own DSH configuration, so the live list
+    // wins. An explicit entry supplies the endpoint, the credential and the
+    // protocol; it does not get to pin which models that endpoint serves --
+    // pinning is what made a model added in DSH unreachable through this gateway
+    // until someone edited the profile by hand, and a model deleted there stay
+    // routable. The explicit list is used only when discovery found no models at
+    // all, which is the case for a route whose provider row this plugin cannot
+    // read.
+    const models = found.models !== undefined && found.models.length > 0 ? found.models : backend.models
+    const contextWindows = found.contextWindows ?? backend.contextWindows
+    return {
+      ...backend,
+      ...(models === undefined ? {} : { models }),
+      ...(contextWindows === undefined ? {} : { contextWindows }),
+    }
   })
   const merged = [...mergedExplicit, ...enriched.filter(backend => !explicitProviders.has(backend.provider))]
   registerDeclaredWindows(merged)

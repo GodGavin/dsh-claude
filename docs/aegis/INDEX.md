@@ -27,3 +27,5 @@ plan when needed, against the maintained architecture reference.
 | --- | --- | --- | --- |
 | 2026-08-15 | spec | docs/aegis/spec/2026-08-15-dsh-claude-spec.md | dsh-claude Product and Architecture Spec |
 | 2026-08-15 | plan | docs/aegis/plan/2026-08-15-dsh-claude-implementation-plan.md | dsh-claude Implementation Plan |
+| 2026-12-04 | plan | docs/aegis/plans/2026-12-04-dsh-shell-settings.md | dsh-shell-settings Design and Implementation Plan |
+| 2026-12-04 | evidence | docs/aegis/evidence/2026-12-04-shell-settings-v1-config-editor.md | V1: configEditor cannot write `disabled` |
