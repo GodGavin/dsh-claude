@@ -1,4 +1,3 @@
-import { watch } from 'node:fs'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Context } from '@deepseek-ai/cordis'
 import { dirname, join } from 'node:path'
@@ -54,7 +53,7 @@ import { registerClaudeUpdateRoutes } from './update-routes.ts'
 import { registerClaudeRuntimeRoutes } from './runtime-routes.ts'
 import { claudeUserSettingsPath, discoverDshBackends, mergeClaudeBackends, neutralizeClaudeUserEnv, type ClaudeModelBackend } from './backend-autowire.ts'
 import { claudeCliVisibleModel, readRouteMode } from './backend-autowire.ts'
-import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, latestClaudeModels, probeClaudeModels, setClaudeCatalogExtras, type ClaudeModelRow } from './model-catalog.ts'
+import { canonicalClaudeModelId, claudeModelRow, claudeModelValue, ensureClaudeModels, latestClaudeModels, probeClaudeModels, setClaudeCatalogExtras } from './model-catalog.ts'
 import { withElectronNodeRunner } from './windows-job-runner.ts'
 import { PACKAGE_NAME, defaultPatchPath, migratePatchPackageName } from './patch-migration.ts'
 import { detectWindowsSystemProxy, withSystemProxy, type ProxyEnv } from './system-proxy.ts'
@@ -236,9 +235,6 @@ export function mountClaudeMetadata(
   }, 'dsh-claude: agent metadata bridge')
 }
 
-/** Coalesce the write+rename an editor performs into one republish. */
-const PROFILE_WATCH_DEBOUNCE_MS = 400
-
 export async function apply(ctx: Context, config: Config): Promise<void> {
   // Every subprocess this plugin starts goes through one runtime so the
   // Desktop 2.0.7 Windows Job runner workaround applies to all of them, and so
@@ -295,82 +291,32 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // already belongs to, and users pick from their own provider's group anyway.
   // Routing is handled underneath: the bridge decides the upstream model, and
   // the credential is resolved per session.
-  // The Claude gateway advertises exactly the models configured in DSH, read from
-  // the same provider rows discovery already understands. Nothing is tabulated
-  // here: a model added or removed in DSH is picked up on the next refresh, and
-  // the gateway's own full catalogue is never imported -- only what the user
-  // chose to configure belongs on this gateway.
-  const publishConfiguredModels = async (): Promise<readonly string[]> => {
+  // This provider's own lineup is the CLI's, and nothing else. A gateway model
+  // advertised here as well as in the provider group it belongs to reads as a
+  // second, conflicting entry -- users pick from their own provider's group, and
+  // the routing underneath already sends it to the right upstream.
+  setClaudeCatalogExtras([])
+
+  // What this gateway can route, for the runtime page and the refresh action.
+  // Derived from the DSH provider rows on every call; never tabulated, and never
+  // imported from the upstream catalogue.
+  const routableModels = async (): Promise<readonly string[]> => {
     const discovered = await discoverDshBackends().catch(() => undefined)
-    const rows: ClaudeModelRow[] = []
+    const models: string[] = []
     const seen = new Set<string>()
     for (const backend of discovered?.backends ?? []) {
-      // The built-in DeepSeek account is not a user-configured route.
       if (backend.auth === 'account-token') continue
       for (const model of backend.models ?? []) {
         if (model === '' || seen.has(model)) continue
         seen.add(model)
-        const window = backend.contextWindows?.[model]
-        rows.push({
-          id: model,
-          value: model,
-          name: model,
-          description: backend.provider,
-          ...(window === undefined ? {} : { contextWindow: window }),
-        })
+        models.push(model)
       }
     }
-    setClaudeCatalogExtras(rows)
-    // `llm/models-updated` is the documented seam for this: the browser's model
-    // directory subscribes to it and re-reads `listModels()`, so without it a
-    // roster change stays invisible in the selector no matter what the Host
-    // serves. DSH's own providers emit it; a plugin that changes what it
-    // advertises must emit it too.
-    // The event name comes from the LLM package's own typert declaration, which
-    // this plugin does not import, so the context is widened for this one call.
-    const emitter = ctx as unknown as { emit(event: string, ...args: unknown[]): void }
-    for (const provider of CLAUDE_CODE_PROVIDER_IDS) emitter.emit('llm/models-updated', provider)
-    return rows.map(row => row.id)
+    return models
   }
-  await publishConfiguredModels()
+  await routableModels()
 
-  // Auto: re-publish whenever a profile that declares models changes.
-  //
-  // Watched rather than polled, and watched across every profile rather than the
-  // one this Host runs: `discoverDshBackends` reads them all, so the roster it
-  // builds is correct regardless of which profile the launcher selected, and
-  // `profileContext` is not a dependency of this plugin.
-  ctx.effect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const republish = (): void => {
-      if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => {
-        timer = undefined
-        void publishConfiguredModels()
-          .then(ids => ctx.logger.warn(`dsh-claude: republished ${String(ids.length)} configured model(s) after a profile change`))
-          .catch((error: unknown) => {
-            ctx.logger.warn(`dsh-claude: could not republish the configured models: ${error instanceof Error ? error.message : String(error)}`)
-          })
-      }, PROFILE_WATCH_DEBOUNCE_MS)
-      timer.unref?.()
-    }
-    let watcher: ReturnType<typeof watch> | undefined
-    try {
-      watcher = watch(dshHomePath('profiles'), { recursive: true, persistent: false }, (_event, filename) => {
-        // Only a profile patch carries models; cordis.yml and lock files churn
-        // constantly and would republish for nothing.
-        if (filename === null || !String(filename).includes('cordis')) return
-        republish()
-      })
-      watcher.unref?.()
-    } catch (error) {
-      ctx.logger.warn(`dsh-claude: cannot watch profiles for model changes: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    return () => {
-      if (timer !== undefined) clearTimeout(timer)
-      watcher?.close()
-    }
-  }, 'dsh-claude: watch the configured model roster')
+
   // Settings overrides win over the plugin config; the supervisor reads the
   // shared config object on every admission and idle schedule, so updates take
   // effect without a restart. The renderer is not kept here: the adapter reads
@@ -1068,24 +1014,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       config: supervisorConfig,
       snapshots: () => supervisor.snapshots(),
     })
-    // Manual refresh: re-read the DSH model configuration and republish it on this
-    // gateway, so a model added in Settings appears without restarting the Host.
+    // Reports what this gateway can route right now, re-read from the DSH provider
+    // rows. It deliberately does not touch the advertised catalogue: this
+    // provider lists the CLI's own lineup only.
     registerPluginRoute(webCtx, {
       mode: 'unary',
       kind: 'exact',
       path: CLAUDE_MODEL_ROSTER_PATH,
       methods: ['GET', 'POST'],
       budget: 'git',
-      handler: async (io) => {
-        // GET reports what the gateway currently advertises; POST re-reads the DSH
-        // configuration first. Keeping them apart is what lets a caller tell an
-        // automatic republish (the profile watcher) from a manual one.
-        const models = io.method === 'POST'
-          ? await publishConfiguredModels()
-          : latestClaudeModels().filter(row => !row.id.startsWith('hub:')).map(row => row.id)
+      handler: async () => {
+        const models = await routableModels()
         return { status: 200, value: { models, count: models.length } }
       },
     })
+
     const desktopActions = webCtx.get('desktopActions') as { requestRestart?: () => void } | undefined
     registerClaudeUpdateRoutes(webCtx, subprocess, {
       ...(typeof desktopActions?.requestRestart === 'function'
